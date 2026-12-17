@@ -3,10 +3,12 @@
 set -eu
 umask 077
 box=$1
-pkg=$2
-source_id=$3
-target_id=$4
-app_id=$5
+# An older script rejects the flag as an invalid package, even for preview.
+mode=$2
+pkg=$3
+source_id=$4
+target_id=$5
+app_id=$6
 base=/data
 
 fail() { echo "$*" >&2; exit 1; }
@@ -22,22 +24,53 @@ unlocked() {
     [ "$(am get-started-user-state "$1")" = RUNNING_UNLOCKED ] || fail "Start and unlock profile $1"
 }
 
+# A Kotlin mutex cannot coordinate installations in different profiles. Keep the
+# same open directory descriptor through rollback; mksh closes fd 9 on exec.
+exec 9<"$base/user"
+"$box" flock -n 0 <&9 || fail 'Cannot acquire clone lock. Check for another clone in progress.'
+
 unlocked "$source_id"
 unlocked "$target_id"
 # Android shares package code across users. Check the complete base + split list.
 apks=$(pm path --user "$source_id" "$pkg") || fail 'Source package is not installed'
 case "$apks" in package:*) ;; *) fail 'Source package is not installed' ;; esac
-installed=$(pm path --user "$target_id" "$pkg" 2>/dev/null) || installed=''
-if [ -z "$installed" ]; then
-    pm install-existing --user "$target_id" "$pkg"
-fi
-[ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Target APKs do not match'
-
 # Use the real backing storage, not the caller's emulated-storage view.
 for user in "$source_id" "$target_id"; do
     android=$base/media/$user/Android
     if [ ! -d "$android" ] || [ -L "$android" ]; then fail "Storage unavailable for profile $user"; fi
 done
+
+# pm path can return an empty result with status 0 or 1 for an absent app.
+# Cross-check with the exact package name; pm list filters are substring matches.
+unknown_target() { fail 'Cannot verify destination package'; }
+matches=$(pm list packages --user "$target_id" "$pkg" 2>&1) || unknown_target
+operation=install
+while IFS= read -r line; do
+    case "$line" in
+        "package:$pkg") operation=replace ;;
+        ''|package:*) ;;
+        *) unknown_target ;;
+    esac
+done <<EOF
+$matches
+EOF
+rc=0
+installed=$(pm path --user "$target_id" "$pkg" 2>&1) || rc=$?
+if [ "$operation" = replace ]; then
+    [ "$rc" = 0 ] && [ -n "$installed" ] || unknown_target
+    [ "$installed" = "$apks" ] || fail 'Target APKs do not match'
+else
+    [ "$rc" -le 1 ] && [ -z "$installed" ] || unknown_target
+fi
+if [ "$mode" = --preview ]; then
+    echo "$operation"
+    exit 0
+fi
+[ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
+if [ "$operation" = install ]; then
+    pm install-existing --user "$target_id" "$pkg"
+    [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Target APKs do not match'
+fi
 am force-stop --user "$source_id" "$pkg"
 am force-stop --user "$target_id" "$pkg"
 
@@ -112,6 +145,19 @@ verify_absent() {
     esac
 }
 
+# Package paths can stay the same across a data reset. Snapshot only fixed,
+# whitespace-free package roots, never names from inside an app's directory.
+directory_id() {
+    [ ! -L "$1" ] || fail "Unsafe directory: $1"
+    if [ -d "$1" ]; then
+        "$box" stat -c '%d:%i/%u:%g:%f:%Y:%Z' "$1" || fail "Cannot stat: $1"
+    else
+        verify_absent "$1"
+        echo absent
+    fi
+}
+
+roots=
 for kind in user user_de data obb media; do
     case "$kind" in
         user|user_de)
@@ -150,12 +196,11 @@ for kind in user user_de data obb media; do
             fi
             ;;
     esac
-    if [ -d "$src" ] && [ -d "$dst" ]; then
-        # Some devices share OBB storage between users. Never clear a shared tree.
-        src_inode=$("$box" stat -c '%d:%i' "$src")
-        dst_inode=$("$box" stat -c '%d:%i' "$dst")
-        if [ "$src_inode" = "$dst_inode" ]; then continue; fi
-    fi
+    src_id=$(directory_id "$src")
+    dst_id=$(directory_id "$dst")
+    # Some devices share OBB storage between users. Never clear a shared tree.
+    if [ "${src_id%%/*}" = "${dst_id%%/*}" ]; then continue; fi
+    roots="$roots $src:$src_id $dst:$dst_id"
     work=$("$box" mktemp -d "${dst%/*}/.nb-clone.XXXXXXXX")
     work_dirs="$work $work_dirs"
     if [ -d "$src" ]; then
@@ -189,6 +234,11 @@ unlocked "$target_id"
 [ "$(pm path --user "$source_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
 [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
 am force-stop --user "$target_id" "$pkg"
+for snapshot in $roots; do
+    dir=${snapshot%%:*}
+    current=$(directory_id "$dir")
+    [ "$current" = "${snapshot#*:}" ] || fail "Directory changed during clone: $dir"
+done
 for work in $work_dirs; do
     dst=${work%/*}/$pkg
     [ ! -L "$dst" ] || fail "Unsafe destination: $dst"

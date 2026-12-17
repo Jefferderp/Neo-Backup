@@ -6,6 +6,15 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
 class CloneAppActionTest {
+    @Test
+    fun `only an unambiguous preview can authorize the corresponding action`() {
+        assertEquals("--install", CloneAppAction.parsePreview(listOf("install"))?.argument)
+        assertEquals("--replace", CloneAppAction.parsePreview(listOf("replace"))?.argument)
+        assertNull(CloneAppAction.parsePreview(emptyList()))
+        assertNull(CloneAppAction.parsePreview(listOf("install", "replace")))
+        assertNull(CloneAppAction.parsePreview(listOf("error")))
+    }
+
     private val users = listOf(
         "Users:",
         "\tUserInfo{0:Owner:13} running",

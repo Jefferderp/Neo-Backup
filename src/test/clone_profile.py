@@ -19,6 +19,12 @@ class CloneTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.mock('pm', '''
 case "$1" in
+  list)
+    if [ -n "$LIST_FAILED" ]; then exit 1; fi
+    echo package:org.example.app.debug
+    if [ "$4" != "${MISSING_USER:-10}" ] || [ -e installed ] || [ -n "$PATH_FAILED" ]; then
+        echo package:org.example.app
+    fi ;;
   path)
     if [ "$3" = "${MISSING_USER:-10}" ] && [ ! -e installed ]; then exit "${ABSENT_STATUS:-1}"; fi
     echo package:/base.apk
@@ -50,7 +56,14 @@ case "$1" in
   mv) case "$2" in
         */user_de/*/new/*) if [ -n "$MOVE_ERROR" ]; then touch space_exhausted; exit 1; fi ;;
       esac ;;
-  cp) if [ -n "$NO_SPACE" ] && [ "${3#*/obb/}" != "$3" ]; then exit 1; fi ;;
+  cp)
+    if [ -n "$NO_SPACE" ] && [ "${3#*/obb/}" != "$3" ]; then exit 1; fi
+    if [ -n "$RECREATE" ] && [ "${3#*/obb/}" != "$3" ]; then
+        dst=data/user/10/org.example.app
+        # Some host mounts synthesize inode numbers from the pathname. Also
+        # change mode so the replacement is distinguishable on those hosts.
+        mv "$dst" "$dst.previous" && mkdir -m 0711 "$dst" && touch "$dst/recreated"
+    fi ;;
 esac
 if [ -n "$TOYBOX" ]; then exec "$TOYBOX" "$@"; fi
 exec "$@"''')
@@ -69,14 +82,47 @@ exec "$@"''')
     def pair(self, tree):
         return tuple(self.root / 'data' / tree.format(user) / PKG for user in [0, 10])
 
-    def clone(self, target='10', source='0', **env):
+    def clone(self, target='10', source='0', mode=None, **env):
         self.assertTrue(SCRIPT.exists(), 'Missing clone entry point')
         # Only the sandbox copy may use an alternate data root.
         script = SCRIPT.read_text().replace('base=/data\n', 'base=$PWD/data\n')
         self.assertIn('base=$PWD/data\n', script)
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', 'box', PKG, source, target, '10123'],
+        if mode is None:
+            missing = target == env.get('MISSING_USER', '10') and not (self.root / 'installed').exists()
+            mode = '--install' if missing else '--replace'
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', 'box', mode, PKG, source, target, '10123'],
                               cwd=self.root, env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', **env),
                               capture_output=True, text=True)
+
+    def test_preview_is_read_only_and_distinguishes_install_from_replace(self):
+        for expected in ('install', 'replace'):
+            if expected == 'replace':
+                (self.root / 'installed').touch()
+            result = self.clone(mode='--preview')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+            calls = (self.root / 'calls').read_text()
+            for command in ('install-existing', 'force-stop', 'mktemp', 'box cp', 'box mv'):
+                self.assertNotIn(command, calls)
+            self.assertEqual((self.pair(PATHS[0])[1] / 'stale').read_text(), 'old')
+
+    def test_stale_confirmation_cannot_change_operation(self):
+        for confirmed in ('--replace', '--install'):
+            if confirmed == '--install':
+                (self.root / 'installed').touch()
+            result = self.clone(mode=confirmed)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Destination changed', result.stderr)
+            calls = (self.root / 'calls').read_text()
+            self.assertNotIn('install-existing', calls)
+            self.assertNotIn('force-stop', calls)
+
+    def test_ambiguous_target_is_not_an_install(self):
+        for error in ('LIST_FAILED', 'PATH_FAILED'):
+            result = self.clone(**{error: '1'})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Cannot verify destination', result.stderr)
+            self.assertNotIn('install-existing', (self.root / 'calls').read_text())
 
     def test_install_splits_and_replace_all_five_trees(self):
         src, _ = self.pair(PATHS[0])
@@ -154,9 +200,34 @@ exec "$@"''')
         self.assertNotEqual(self.clone(STATE='RUNNING_LOCKED').returncode, 0)
         self.assertNotIn('force-stop', (self.root / 'calls').read_text())
 
+    def test_other_profile_cannot_start_a_concurrent_clone(self):
+        import fcntl
+        (self.root / 'installed').touch()
+        fd = os.open(self.root / 'data/user', os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.clone(source='10', target='0')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('clone lock', result.stderr)
+            self.assertNotIn('force-stop', (self.root / 'calls').read_text())
+        finally:
+            os.close(fd)
+        self.assertEqual(self.clone(source='10', target='0').returncode, 0)
+
     def test_split_mismatch(self):
         self.assertNotEqual(self.clone(MISMATCH='1').returncode, 0)
         self.assertNotIn('force-stop', (self.root / 'calls').read_text())
+
+    def test_recreated_destination_during_staging_is_not_overwritten(self):
+        (self.root / 'installed').touch()
+        result = self.clone(RECREATE='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Directory changed', result.stderr)
+        self.assertTrue((self.pair(PATHS[0])[1] / 'recreated').exists())
+        for tree in PATHS[1:]:
+            self.assertTrue((self.pair(tree)[1] / 'stale').exists())
+        self.assertNotIn('box mv', (self.root / 'calls').read_text())
+        self.assertFalse(list(self.root.rglob('.nb-clone.*')))
 
     def test_copy_failure_preserves_existing_target(self):
         self.assertNotEqual(self.clone(NO_SPACE='1').returncode, 0)

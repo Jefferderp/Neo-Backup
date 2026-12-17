@@ -44,6 +44,7 @@ internal sealed interface CloneState {
         val pkg: String,
         val appId: Int,
         val label: String,
+        val operation: CloneAppAction.Operation,
     ) : CloneState
     class Running(val request: Confirm) : CloneState
     class Success(val request: Confirm) : CloneState
@@ -62,26 +63,30 @@ internal class CloneViewModel : ViewModel() {
 
     fun browse() = load(null)
 
-    private fun load(app: Package?) {
+    private fun load(app: Package?) = checkRequest {
+        val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
+            ?: return@checkRequest CloneState.InvalidProfiles
+        if (app == null) {
+            CloneState.Browse(route, CloneAppAction.sourceApps(route.ids.source))
+        } else {
+            val pkg = app.packageName
+            val appId = checkNotNull(CloneAppAction.sourceApps(route.ids.source, pkg)[pkg]) {
+                "$pkg is not available in ${route.from}"
+            }
+            val label = if (app.packageLabel == pkg) pkg else "${app.packageLabel} ($pkg)"
+            preview(route, pkg, appId, label)
+        }
+    }
+
+    private suspend fun preview(route: CloneProfiles.Resolved, pkg: String, appId: Int, label: String) =
+        CloneState.Confirm(route, pkg, appId, label, CloneAppAction.preview(pkg, route, appId))
+
+    private fun checkRequest(check: suspend () -> CloneState) {
         if (state != null) return
         state = CloneState.Checking
         lookup = viewModelScope.launch {
             state = try {
-                val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
-                if (route == null) {
-                    CloneState.InvalidProfiles
-                } else {
-                    val source = route.ids.source
-                    val pkg = app?.packageName
-                    val apps = CloneAppAction.sourceApps(source, pkg)
-                    if (pkg == null) {
-                        CloneState.Browse(route, apps)
-                    } else {
-                        val appId = checkNotNull(apps[pkg]) { "$pkg is not available in ${route.from}" }
-                        val label = if (app.packageLabel == pkg) pkg else "${app.packageLabel} ($pkg)"
-                        CloneState.Confirm(route, pkg, appId, label)
-                    }
-                }
+                check()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -93,7 +98,8 @@ internal class CloneViewModel : ViewModel() {
     fun select(pkg: String) {
         val browser = state as? CloneState.Browse ?: return
         val appId = browser.apps[pkg] ?: return
-        state = CloneState.Confirm(browser.route, pkg, appId, pkg)
+        state = null
+        checkRequest { preview(browser.route, pkg, appId, pkg) }
     }
 
     fun confirm() {
@@ -105,7 +111,7 @@ internal class CloneViewModel : ViewModel() {
                 if (pref_cloneProfiles.readForClone() != request.route.ids) {
                     CloneState.InvalidProfiles
                 } else {
-                    CloneAppAction.run(request.pkg, request.route, request.appId)
+                    CloneAppAction.run(request.pkg, request.route, request.appId, request.operation)
                     CloneState.Success(request)
                 }
             } catch (e: CancellationException) {
@@ -137,7 +143,12 @@ internal fun CloneDialog(model: CloneViewModel) {
             stringResource(R.string.prefs_user_short),
             stringResource(R.string.prefs_clone_profiles),
         )
-        is CloneState.Confirm -> state.message(R.string.clone_confirm)
+        is CloneState.Confirm -> state.message(R.string.clone_confirm) + "\n\n" + stringResource(
+            when (state.operation) {
+                CloneAppAction.Operation.INSTALL -> R.string.clone_install_notice
+                CloneAppAction.Operation.REPLACE -> R.string.clone_replace_notice
+            },
+        )
         is CloneState.Running -> state.request.message(R.string.clone_progress)
         is CloneState.Success -> state.request.message(R.string.clone_success)
         is CloneState.Failure -> stringResource(R.string.clone_error) + (state.message?.let { "\n$it" } ?: "")
@@ -159,7 +170,11 @@ internal fun CloneDialog(model: CloneViewModel) {
         },
         confirmButton = {
             if (state is CloneState.Confirm) {
-                TextButton(onClick = model::confirm) { Text(stringResource(R.string.clone_button)) }
+                val action = when (state.operation) {
+                    CloneAppAction.Operation.INSTALL -> R.string.clone_install_button
+                    CloneAppAction.Operation.REPLACE -> R.string.clone_replace_button
+                }
+                TextButton(onClick = model::confirm) { Text(stringResource(action)) }
             } else if (state !is CloneState.Running && state !is CloneState.Checking) {
                 TextButton(onClick = model::dismiss) { Text(stringResource(R.string.dialogOK)) }
             }

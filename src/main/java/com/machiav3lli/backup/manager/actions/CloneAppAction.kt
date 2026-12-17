@@ -70,7 +70,31 @@ object CloneAppAction {
         parsePackages(lines, source, Process.myUid() % UID_RANGE)
     }
 
-    suspend fun run(pkg: String, route: CloneProfiles.Resolved, expectedAppId: Int) = withContext(Dispatchers.IO) {
+    enum class Operation(val argument: String) {
+        INSTALL("--install"), REPLACE("--replace")
+    }
+
+    internal fun parsePreview(lines: List<String>) = when (lines.singleOrNull()) {
+        "install" -> Operation.INSTALL
+        "replace" -> Operation.REPLACE
+        else -> null
+    }
+
+    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Operation {
+        val lines = invokeScript(pkg, route, appId, "--preview")
+        return checkNotNull(parsePreview(lines)) { "Cannot verify destination package" }
+    }
+
+    suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation) {
+        invokeScript(pkg, route, appId, confirmed.argument)
+    }
+
+    private suspend fun invokeScript(
+        pkg: String,
+        route: CloneProfiles.Resolved,
+        expectedAppId: Int,
+        mode: String,
+    ): List<String> = withContext(Dispatchers.IO) {
         cloneLock.withLock {
             require(route.ids.resolve(profiles()) == route) { "Clone profiles changed" }
             val (source, target) = route.ids
@@ -80,11 +104,12 @@ object CloneAppAction {
             val script = checkNotNull(InternalShellScriptPlugin.findScript("clone")) {
                 "Clone script not available"
             }
-            val command = "sh ${quote(script)} $utilBoxQ ${quote(pkg)} $source $target $appId"
+            val command = "sh ${quote(script)} $utilBoxQ $mode ${quote(pkg)} $source $target $appId"
             val result = runAsRoot(command, throwFail = false)
             check(result.isSuccess) {
                 result.err.joinToString("\n").ifBlank { "Clone failed (exit ${result.code})" }
             }
+            result.out
         }
     }
 }
