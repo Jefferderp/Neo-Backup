@@ -38,13 +38,15 @@ case "$1" in
   path)
     if [ "$3" = "${MISSING_USER:-10}" ] && [ ! -e installed ]; then exit "${ABSENT_STATUS:-1}"; fi
     echo package:/base.apk
-    if [ "$3" != 10 ] || [ -z "$MISMATCH" ]; then echo package:/split.apk; fi ;;
+    if [ "$3" != 10 ] || [ -z "$MISMATCH" ]; then echo package:/split.apk; fi
+    if [ -f pm_error ]; then exit 1; fi ;;
   install-existing) touch installed ;;
   *) exit 1 ;;
 esac''')
         self.mock('am', '''
 case "$1" in
-  get-started-user-state) echo "${STATE:-RUNNING_UNLOCKED}" ;;
+  get-started-user-state) echo "${STATE:-RUNNING_UNLOCKED}"
+      if [ -n "$STATE_ERROR" ]; then exit 1; fi ;;
   force-stop) if [ -n "$GROW" ]; then touch grown; fi ;;
   *) exit 1 ;;
 esac''')
@@ -76,6 +78,26 @@ exec /bin/mkdir "$@"''')
       if [ -n "$DF_FAILS" ]; then exit 1; fi; exit 0 ;;
   chown) exit 0 ;;
   move)
+      if [ -n "$UPDATE_DURING_MOVE" ]; then touch pm_error; fi
+      case "$2" in
+        */user_de/10/*/new/.hidden*)
+          if [ -n "$RESET_BEFORE_ROLLBACK" ] && [ ! -e injected ]; then
+              dst=data/media/10/Android/obb/org.example.app
+              mv "$dst" before-reset && mkdir "$dst" && echo reset > "$dst/.hidden file" && touch injected
+              exit 1
+          fi ;;
+        */user/10/org.example.app/stale)
+          if [ -n "$RESET_AT_MOVE" ] && [ ! -e injected ]; then
+              mv "${2%/*}" before-reset && mkdir "${2%/*}" && echo reset > "$2" && touch injected
+          fi ;;
+      esac
+      if [ -n "$RESET_LATER_ROOT" ] && [ ! -e injected ]; then
+          dst=data/user/10/org.example.app
+          mv "$dst" before-reset && mkdir "$dst" && echo reset > "$dst/new-user-data" && touch injected
+      fi
+      if [ -n "$LOSE_STAGE" ] && [ ! -e injected ]; then
+          mv data/user/10/.nb-clone.*/new missing-stage && touch injected
+      fi
       case "$2" in
         */user/10/*/new/.hidden*) if [ -n "$COLLISION" ]; then
             dest=$3
@@ -122,6 +144,7 @@ exec /bin/mkdir "$@"''')
       fi ;;
   sha256sum) if [ -n "$HASH_ERROR" ]; then cat >/dev/null; printf '%064d  -\\n' 0; exit 1; fi ;;
   cp)
+    if [ -n "$PM_ERROR_AFTER_COPY" ]; then touch pm_error; fi
     if [ -n "$SOURCE_CHANGE" ]; then
         case "$3" in */user_de/0/org.example.app)
             printf after > data/user/0/org.example.app/state &&
@@ -190,6 +213,10 @@ exec "$@"''')
         # Only the sandbox copy may inspect a fake process table.
         script = script.replace('proc_root=/proc\n', 'proc_root=$PWD/proc\n')
         self.assertIn('proc_root=$PWD/proc\n', script)
+        if env.pop('INTERRUPT', False):
+            move = '"$helper" move "$1" "$2" "$guard" "$key"'
+            self.assertEqual(script.count(move), 1)
+            script = script.replace(move, move + ' && kill -KILL "$$"')
         if mode is None:
             missing = target == env.get('MISSING_USER', '10') and not (self.root / 'installed').exists()
             mode = '--install' if missing else '--replace'
@@ -197,7 +224,7 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v2', 'box', mode, PKG, source, target, '10123', 'box'],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v3', 'box', mode, PKG, source, target, '10123', 'box'],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                        NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
@@ -208,6 +235,72 @@ exec "$@"''')
         (self.root / 'proc' / '424242' / 'status').write_text(
             f'Name:\tfakeapp\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
         (self.root / 'proc' / '424242' / 'hits').touch()
+
+    def test_rollback_does_not_pull_entries_out_of_a_recreated_directory(self):
+        (self.root / 'installed').touch()
+        result = self.clone(RESET_BEFORE_ROLLBACK=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        dst = self.pair(PATHS[3])[1]
+        self.assertEqual((dst / '.hidden file').read_text(), 'reset\n')
+        self.assertFalse((dst / 'stale').exists())
+        old, = dst.parent.glob('.nb-clone.*/old/stale')
+        self.assertEqual(old.read_text(), 'old')
+        self.assertIn(f'NB_RECOVERY {old.parents[1]}', result.stdout)
+
+    def test_recovery_paths_are_announced_before_the_first_move(self):
+        (self.root / 'installed').touch()
+        result = self.clone(INTERRUPT=1)
+        self.assertEqual(result.returncode, -9, result.stderr)
+        work, = self.pair(PATHS[4])[1].parent.glob('.nb-clone.*')
+        self.assertEqual((work / 'old/stale').read_text(), 'old')
+        self.assertIn(f'NB_PENDING {work}', result.stdout)
+        self.assertNotIn('NB_FINISHED', result.stdout)
+
+    def test_missing_staged_ce_tree_never_becomes_a_removal(self):
+        (self.root / 'installed').touch()
+        result = self.clone(LOSE_STAGE=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotIn('NB_COMMITTED', result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        for tree in PATHS:
+            self.assertEqual((self.pair(tree)[1] / 'stale').read_text(), 'old')
+
+    def test_destination_reset_while_publishing_other_tree(self):
+        (self.root / 'installed').touch()
+        result = self.clone(RESET_LATER_ROOT=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.pair(PATHS[0])[1] / 'new-user-data').read_text(), 'reset\n')
+        for tree in PATHS[1:]:
+            self.assertEqual((self.pair(tree)[1] / 'stale').read_text(), 'old')
+
+    def test_reset_after_shell_check_cannot_displace_new_entries(self):
+        (self.root / 'installed').touch()
+        result = self.clone(RESET_AT_MOVE=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.pair(PATHS[0])[1] / 'stale').read_text(), 'reset\n')
+        self.assertEqual((self.root / 'before-reset/stale').read_text(), 'old')
+
+    def test_failed_state_query_with_valid_stdout_blocks_preview(self):
+        result = self.clone(mode='--preview', STATE_ERROR=1)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_failed_pm_query_with_matching_paths_blocks_publication(self):
+        (self.root / 'installed').touch()
+        result = self.clone(PM_ERROR_AFTER_COPY=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('box move', (self.root / 'calls').read_text())
+
+    def test_package_must_still_be_verifiable_at_commit(self):
+        (self.root / 'installed').touch()
+        result = self.clone(UPDATE_DURING_MOVE=1)
+        self.assertTrue((self.root / 'pm_error').exists())
+        self.assertNotIn('NB_COMMITTED', result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        for tree in PATHS:
+            self.assertEqual((self.pair(tree)[1] / 'stale').read_text(), 'old')
 
     def test_source_changed_between_copies(self):
         (self.root / 'installed').touch()
@@ -310,6 +403,9 @@ exec "$@"''')
     def test_displaced_data_retained_after_verified_clone(self):
         (self.root / 'installed').touch()
         result = self.clone()
+        self.assertEqual(result.stdout.splitlines()[-1], 'NB_FINISHED')
+        pending = [line.split()[1] for line in result.stdout.splitlines() if line.startswith('NB_PENDING ')]
+        self.assertCountEqual(pending, [str(p) for p in self.root.rglob('.nb-clone.*')])
         self.assertEqual(result.returncode, 0, result.stderr)
         for tree in PATHS:
             _, dst = self.pair(tree)

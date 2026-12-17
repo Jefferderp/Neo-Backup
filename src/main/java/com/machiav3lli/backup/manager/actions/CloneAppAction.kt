@@ -114,31 +114,48 @@ object CloneAppAction {
     }
 
     internal fun parseOutcome(code: Int, out: List<String>, err: List<String>): Outcome {
+        val pending = linkedSetOf<String>()
         val backups = mutableListOf<String>()
         val cleanup = mutableListOf<String>()
         val recovery = mutableListOf<String>()
         var commits = 0
+        var finished = false
         var malformed = false
         // pm may also write informational lines to stdout.
         for (line in out) {
             when {
-                line == "NB_COMMITTED" -> commits++
+                finished && line.startsWith("NB_") -> malformed = true
+                line == "NB_FINISHED" -> finished = true
+                line.startsWith("NB_PENDING /") -> {
+                    if (!pending.add(line.substringAfter(' ')) || commits != 0 || recovery.isNotEmpty()) malformed = true
+                }
+                line == "NB_COMMITTED" -> {
+                    if (backups.isNotEmpty() || cleanup.isNotEmpty()) malformed = true
+                    commits++
+                }
                 line.startsWith("NB_BACKUP /") -> backups += line.substringAfter(' ')
                 line.startsWith("NB_CLEANUP /") -> cleanup += line.substringAfter(' ')
                 line.startsWith("NB_RECOVERY /") -> recovery += line.substringAfter(' ')
                 line.startsWith("NB_") -> malformed = true
             }
         }
-        if (code == 0 && commits == 1 && recovery.isEmpty() && !malformed) {
-            return Outcome.Committed(backups, cleanup)
-        }
         val detail = err.joinToString("\n").takeIf { it.isNotBlank() }
         val paths = recovery + backups + cleanup
+        // The shell announces each work directory before displacing data.
+        // Only a complete cleanup report can narrow that list after a failure.
+        if (paths.any { it !in pending } || paths.distinct().size != paths.size) malformed = true
+        if (malformed || !finished && pending.isNotEmpty()) {
+            return Outcome.RecoveryRequired((pending + paths).toList(), detail)
+        }
+        if (code == 0 && commits == 1 && recovery.isEmpty() && finished && pending.isNotEmpty()) {
+            return Outcome.Committed(backups, cleanup)
+        }
         // A lost shell or contradictory result is not evidence of a safe rollback.
-        if (code in 1..125 && commits == 0 && paths.isEmpty() && !malformed) {
+        if (code in 1..125 && commits == 0 && paths.isEmpty()) {
             return Outcome.Failed(detail ?: "Exit $code")
         }
-        return Outcome.RecoveryRequired(paths, detail)
+        val uncertain = code !in 1..125 || commits != 0 || backups.isNotEmpty() || cleanup.isNotEmpty()
+        return Outcome.RecoveryRequired(if (uncertain) (pending + paths).toList() else paths, detail)
     }
 
     suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation): Outcome {
@@ -185,7 +202,7 @@ object CloneAppAction {
                 "Clone script not available"
             }
             val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
-            val command = "sh ${quote(script)} --v2 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
+            val command = "sh ${quote(script)} --v3 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
             runAsRoot(command, throwFail = false)
         }
     }

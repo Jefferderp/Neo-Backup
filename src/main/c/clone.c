@@ -33,11 +33,23 @@ static int open_dir(int parent, const char *name) {
 
 // Never emulate this with stat followed by rename. Pin both parents and let
 // the kernel reject *any* existing name, including a dangling symlink.
-static int move(char *from, char *to) {
+static int move(char *from, char *to, const char *guard, const char *expected) {
     char *a = strrchr(from, '/'), *b = strrchr(to, '/');
     require(a && b && a[1] && b[1]);
     *a++ = *b++ = 0;
     int src = open_dir(AT_FDCWD, from), dst = open_dir(AT_FDCWD, to);
+    // A package reset can recreate a directory after the shell's last check.
+    // Check the actual fd used for entry moves, including during rollback.
+    struct stat st;
+    if (!strcmp(guard, "from")) require(fstat(src, &st) == 0);
+    else if (!strcmp(guard, "to")) require(fstat(dst, &st) == 0);
+    else if (!strcmp(guard, "tree")) {
+        require(fstatat(src, a, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode));
+    } else return 2;
+    char key[64];
+    int len = snprintf(key, sizeof(key), "%llu:%llu", (unsigned long long)st.st_dev,
+                       (unsigned long long)st.st_ino);
+    require(len > 0 && (size_t)len < sizeof(key) && !strcmp(key, expected));
     if (syscall(SYS_renameat2, src, a, dst, b, RENAME_NOREPLACE)) {
         perror("Cannot move clone entry without replacing another file");
         return 1;
@@ -159,7 +171,7 @@ static int space(const char *total, const char *used, const char *available) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && !strcmp(argv[1], "move")) return move(argv[2], argv[3]);
+    if (argc == 6 && !strcmp(argv[1], "move")) return move(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && !strcmp(argv[1], "digest")) return digest(argv[2], argv[3]);
     if (argc == 5 && !strcmp(argv[1], "space")) return space(argv[2], argv[3], argv[4]);
     return 2;

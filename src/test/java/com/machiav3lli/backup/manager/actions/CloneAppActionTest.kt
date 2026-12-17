@@ -15,14 +15,17 @@ class CloneAppActionTest {
 
     @Test
     fun `commit with retained previous data is not a cleanup warning`() {
-        val out = listOf("Package org.example installed for user: 0", "NB_COMMITTED", "NB_BACKUP $ce", "NB_BACKUP $de")
+        val out = listOf("Package org.example installed for user: 0", "NB_PENDING $ce", "NB_PENDING $de",
+            "NB_COMMITTED", "NB_BACKUP $ce", "NB_BACKUP $de", "NB_FINISHED")
         assertEquals(Outcome.Committed(backups = listOf(ce, de)), CloneAppAction.parseOutcome(0, out, emptyList()))
-        assertEquals(Outcome.Committed(), CloneAppAction.parseOutcome(0, listOf("NB_COMMITTED"), emptyList()))
+        assertEquals(Outcome.Committed(), CloneAppAction.parseOutcome(0,
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_FINISHED"), emptyList()))
     }
 
     @Test
     fun `cleanup warnings and rollback paths are independent on commit`() {
-        val out = listOf("NB_COMMITTED", "NB_CLEANUP $ce", "NB_BACKUP $de")
+        val out = listOf("NB_PENDING $ce", "NB_PENDING $de", "NB_COMMITTED", "NB_CLEANUP $ce",
+            "NB_BACKUP $de", "NB_FINISHED")
         assertEquals(Outcome.Committed(backups = listOf(de), cleanup = listOf(ce)),
             CloneAppAction.parseOutcome(0, out, listOf("rmdir failed")))
     }
@@ -32,7 +35,8 @@ class CloneAppActionTest {
         val err = listOf("copy failed", "destination changed")
         assertEquals(Outcome.Failed(err.joinToString("\n")), CloneAppAction.parseOutcome(1, emptyList(), err))
         assertEquals(Outcome.RecoveryRequired(listOf(ce, de), err.joinToString("\n")),
-            CloneAppAction.parseOutcome(1, listOf("NB_RECOVERY $ce", "NB_RECOVERY $de"), err))
+            CloneAppAction.parseOutcome(1, listOf("NB_PENDING $ce", "NB_PENDING $de", "NB_RECOVERY $ce",
+                "NB_RECOVERY $de", "NB_FINISHED"), err))
     }
 
     @Test
@@ -47,12 +51,35 @@ class CloneAppActionTest {
     @Test
     fun `missing or conflicting commit evidence requires inspection instead of continuing`() {
         for (out in listOf(emptyList(), listOf("pm: NB_COMMITTED"), listOf("NB_COMMITTED "),
+            listOf("NB_COMMITTED"), listOf("NB_COMMITTED", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_BACKUP $de", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_BACKUP $ce", "NB_COMMITTED", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_FINISHED", "NB_BACKUP $ce"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_BACKUP $ce", "NB_CLEANUP $ce", "NB_FINISHED"),
             listOf("NB_COMMITTED", "NB_COMMITTED"), listOf("NB_COMMITTED", "NB_RECOVERY $ce"),
             listOf("NB_COMMITTED", "NB_BACKUP relative"))) {
             assertTrue(CloneAppAction.parseOutcome(0, out, emptyList()) is Outcome.RecoveryRequired, out.toString())
         }
         val partial = CloneAppAction.parseOutcome(1, listOf("NB_COMMITTED", "NB_BACKUP $ce"), emptyList())
         assertEquals(listOf(ce), (partial as Outcome.RecoveryRequired).paths)
+    }
+
+    @Test
+    fun `interruption during publication preserves pending paths until cleanup finishes`() {
+        val pending = listOf("NB_PENDING $ce", "NB_PENDING $de")
+        for (code in listOf(1, 137, -1)) {
+            assertEquals(Outcome.RecoveryRequired(listOf(ce, de), null),
+                CloneAppAction.parseOutcome(code, pending, emptyList()))
+        }
+        val committed = pending + listOf("NB_COMMITTED", "NB_BACKUP $ce")
+        assertEquals(Outcome.RecoveryRequired(listOf(ce, de), null),
+            CloneAppAction.parseOutcome(0, committed, emptyList()))
+        assertEquals(Outcome.Committed(backups = listOf(ce)),
+            CloneAppAction.parseOutcome(0, committed + "NB_FINISHED", emptyList()))
+        assertEquals(Outcome.RecoveryRequired(listOf(de), null),
+            CloneAppAction.parseOutcome(1, pending + listOf("NB_RECOVERY $de", "NB_FINISHED"), emptyList()))
+        assertEquals(Outcome.Failed("Exit 1"),
+            CloneAppAction.parseOutcome(1, pending + "NB_FINISHED", emptyList()))
     }
 
     @Test

@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" = 8 ] && [ "$1" = --v2 ] || exit 2
+[ "$#" = 8 ] && [ "$1" = --v3 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -24,7 +24,15 @@ source_uid=$((source_id * 100000 + app_id))
 target_uid=$((target_id * 100000 + app_id))
 
 unlocked() {
-    [ "$(am get-started-user-state "$1")" = RUNNING_UNLOCKED ] || fail "Start and unlock profile $1"
+    state=$(am get-started-user-state "$1") || fail "Cannot verify profile $1"
+    [ "$state" = RUNNING_UNLOCKED ] || fail "Start and unlock profile $1"
+}
+verify_endpoints() {
+    for endpoint in "$source_id" "$target_id"; do
+        unlocked "$endpoint"
+        paths=$(pm path --user "$endpoint" "$pkg") || fail "Cannot verify package in profile $endpoint"
+        [ "$paths" = "$apks" ] || fail 'Package changed during clone'
+    done
 }
 
 # A Kotlin mutex cannot coordinate installations in different profiles. Keep the
@@ -271,9 +279,27 @@ check_space
 scan_processes
 [ -z "$running" ] || fail "$running app restarted before staging"
 
-# One kernel operation, no stat/rename race and no cross-device copy fallback.
+# Remember identities in the shell, independent of writable filesystem state.
+# Keys are device:inode. Package roots have no spaces or colons in their paths.
+lookup_id() {
+    for item in $2; do
+        if [ "${item%%:*}" = "$1" ]; then
+            saved=${item#*:}
+            key=${saved%%/*}
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Guard live parent fds on moves in either direction. Whole external trees
+# use the expected identity of the directory being moved instead.
 move_new() {
-    "$helper" move "$1" "$2"
+    if [ "${1%/*}" = "$dst" ]; then guard=from
+    elif [ "${2%/*}" = "$dst" ]; then guard=to
+    else guard=tree
+    fi
+    "$helper" move "$1" "$2" "$guard" "$key"
 }
 
 # Never rename the package manager's CE/DE roots: Android tracks their inodes.
@@ -293,7 +319,13 @@ move_contents() {
 
 # Work directories only contain fixed paths and mktemp's alphanumeric suffix.
 work_dirs=
+removals=
+planned_removal() {
+    case " $removals " in *" $work "*) return 0 ;; *) return 1 ;; esac
+}
 created=
+staged_ids=
+displacing=
 swapping=
 committed=false
 # No pathnames are parsed from the hashed stream. A hash covers the complete
@@ -309,17 +341,20 @@ unchanged() {
     actual=$(inventory "$1") && expected=$("$box" cat "$work/before") && [ "$actual" = "$expected" ]
 }
 recover() {
-    if [ -d "$work/removed" ]; then
-        move_new "$work/removed" "$dst"
-        return $?
-    fi
+    lookup_id "$dst" "$roots" || return 1
     case " $created " in
         *" $work "*)
-            if [ ! -d "$work/new" ] && [ -d "$dst" ]; then
+            lookup_id "$work" "$staged_ids" || return 1
+            if [ ! -d "$work/new" ]; then
                 move_new "$dst" "$work/new" || return 1
             fi
             return 0 ;;
     esac
+    case " $displacing " in *" $work "*) ;; *) return 0 ;; esac
+    if planned_removal; then
+        move_new "$work/removed" "$dst"
+        return $?
+    fi
     case " $swapping " in
         *" $work "*)
             for marker in "$work/partial"/* "$work/partial"/.[!.]* "$work/partial"/..?*; do
@@ -329,11 +364,9 @@ recover() {
                 move_new "$dst/$name" "$work/new/$name" || return 1
             done ;;
     esac
-    if [ -d "$work/old" ]; then
-        move_contents "$work/old" "$dst" || return 1
-        # A failed glob/stat must not let cleanup discard unrestored entries.
-        "$box" rmdir "$work/old" || return 1
-    fi
+    move_contents "$work/old" "$dst" || return 1
+    # A failed glob/stat must not let cleanup discard unrestored entries.
+    "$box" rmdir "$work/old" || return 1
 }
 
 rollback_work() {
@@ -382,6 +415,7 @@ cleanup() {
             status=1
         fi
     done
+    echo NB_FINISHED
     exit "$status"
 }
 trap cleanup EXIT
@@ -457,9 +491,17 @@ for kind in user user_de data obb media; do
     roots="$roots $src:$src_id $dst:$dst_id"
     work=$("$box" mktemp -d "${dst%/*}/.nb-clone.XXXXXXXX")
     work_dirs="$work $work_dirs"
+    # SIGKILL skips EXIT. Give the client the possible recovery locations
+    # before any live data moves; NB_FINISHED narrows them to retained paths.
+    echo "NB_PENDING $work"
     # Record all five source inventories before making the first copy.
     echo "$kind $src $dst ${owner:-none}" > "$work/info"
-    if [ -d "$src" ]; then
+    # Only a verified missing external source authorizes removing a tree.
+    # Never infer intent from the later availability of temporary files.
+    if [ "$src_id" = absent ]; then
+        case "$kind" in user|user_de) fail "Source disappeared: $src" ;; esac
+        removals="$removals $work"
+    else
         inventory "$src" > "$work/before" || fail "Cannot verify source: $src"
     fi
 done
@@ -469,7 +511,7 @@ stage_dirs=
 for work in $work_dirs; do stage_dirs="$work $stage_dirs"; done
 for work in $stage_dirs; do
     read -r kind src dst owner < "$work/info"
-    if [ -f "$work/before" ]; then
+    if ! planned_removal; then
         mkdir "$work/old" "$work/partial"
         "$box" cp -a "$src" "$work/new"
         "$box" chown -Rh "$owner" "$work/new"
@@ -489,8 +531,10 @@ for work in $stage_dirs; do
             u:*) chcon -Rh "$label" "$work/new" ;;
             *) fail "Cannot read SELinux context: $reference" ;;
         esac
+        staged=$(directory_id "$work/new")
+        [ "$staged" != absent ] || fail "Staged copy unavailable: $work/new"
+        staged_ids="$staged_ids $work:$staged"
     else
-        case "$kind" in user|user_de) fail "Source disappeared: $src" ;; esac
         verify_absent "$src"
     fi
 done
@@ -499,7 +543,7 @@ done
 verify_source() {
     for work in $work_dirs; do
         read -r kind src dst owner < "$work/info"
-        if [ -f "$work/before" ]; then
+        if ! planned_removal; then
             unchanged "$src" || fail "Source changed during clone: $src"
         else
             verify_absent "$src"
@@ -508,10 +552,7 @@ verify_source() {
 }
 verify_source
 # No data is replaced until every copy, permission change and relabel succeeds.
-unlocked "$source_id"
-unlocked "$target_id"
-[ "$(pm path --user "$source_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
-[ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
+verify_endpoints
 stop_and_verify
 for snapshot in $roots; do
     dir=${snapshot%%:*}
@@ -533,14 +574,21 @@ if [ "$mode" = --install ]; then
 fi
 for work in $work_dirs; do
     dst=${work%/*}/$pkg
-    [ ! -L "$dst" ] || fail "Unsafe destination: $dst"
-    if [ ! -d "$work/new" ]; then
+    lookup_id "$dst" "$roots" || fail "Missing snapshot: $dst"
+    current=$(directory_id "$dst")
+    [ "$current" = "$saved" ] || fail "Directory changed during clone: $dst"
+    if planned_removal; then
+        displacing="$displacing $work"
         move_new "$dst" "$work/removed"
         if [ "$mode" = --install ]; then check_empty "$work/removed"; fi
-    elif [ ! -d "$dst" ]; then
+    elif [ ! -d "$work/new" ] || [ -L "$work/new" ]; then
+        fail "Staged copy unavailable: $work/new"
+    elif [ "$current" = absent ]; then
+        lookup_id "$work" "$staged_ids" || fail "Missing snapshot: $work"
         created="$work $created"
         move_new "$work/new" "$dst"
     else
+        displacing="$displacing $work"
         move_contents "$dst" "$work/old"
         # Recheck the actual displaced entries while they can still be restored.
         if [ "$mode" = --install ]; then check_empty "$work/old"; fi
@@ -552,10 +600,16 @@ done
 verify_source
 for work in $work_dirs; do
     dst=${work%/*}/$pkg
-    if [ -d "$work/removed" ]; then
+    lookup_id "$dst" "$roots" || fail "Missing snapshot: $dst"
+    if planned_removal; then
+        current=$(directory_id "$work/removed")
+        [ "${current%%/*}" = "$key" ] || fail "Displaced tree unavailable: $work"
         verify_absent "$dst"
     else
         unchanged "$dst" || fail "Destination changed during clone: $dst"
+        if [ "$key" = absent ]; then lookup_id "$work" "$staged_ids" || fail "Missing snapshot: $work"; fi
+        current=$(directory_id "$dst")
+        [ "${current%%/*}" = "$key" ] || fail "Directory changed during clone: $dst"
     fi
     if [ "$mode" = --install ]; then
         for previous in "$work/old" "$work/removed"; do
@@ -564,6 +618,8 @@ for work in $work_dirs; do
     fi
 done
 for dir in $absent_roots; do verify_absent "$dir"; done
+# Hashing large trees takes time. Recheck both profiles and all splits before commit.
+verify_endpoints
 scan_processes
 [ -z "$running" ] || fail "$running app restarted during publication"
 trap '' HUP INT TERM
