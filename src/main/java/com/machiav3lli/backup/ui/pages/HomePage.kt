@@ -110,8 +110,9 @@ fun HomePage(
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
     val updaterVisible = mainState.updatedPackages.isNotEmpty()
     var updaterExpanded by remember { mutableStateOf(false) }
+    // A null package means batch mode. Recreating Home must dismiss the menu, not change its scope.
     var menuPackage by remember { mutableStateOf<Package?>(null) }
-    val menuExpanded = retain { mutableStateOf(false) }
+    val menuExpanded = remember { mutableStateOf(false) }
     val menuButtonAlwaysVisible = pref_menuButtonAlwaysVisible.value
 
     val openBlocklist = retain { mutableStateOf(false) }

@@ -49,7 +49,37 @@ val generateLocales = tasks.register(name = "gen", type = GenerateBuildConfig::c
     outputDir.set(project.layout.buildDirectory.dir("generated/source/locales/kotlin/main"))
 }
 
+// Android installs the PIE alongside native libraries in a read-only, executable
+// directory. Never copy root executables into writable app/plugin storage.
+val cloneNdk = "28.2.13676358"
+val cloneLibs = layout.buildDirectory.dir("generated/clone/jniLibs")
+val cloneHost = when {
+    System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64"
+    System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64"
+    else -> "linux-x86_64"
+}
+val cloneCompiler = androidComponents.sdkComponents.sdkDirectory.map {
+    it.file("ndk/$cloneNdk/toolchains/llvm/prebuilt/$cloneHost/bin/clang" +
+            if (cloneHost.startsWith("windows")) ".exe" else "")
+}
+val cloneTools = mapOf(
+    "armeabi-v7a" to "armv7a-linux-androideabi", "arm64-v8a" to "aarch64-linux-android",
+    "x86" to "i686-linux-android", "x86_64" to "x86_64-linux-android",
+).map { (abi, triple) ->
+    tasks.register<Exec>("buildCloneTool_$abi") {
+        val source = layout.projectDirectory.file("src/main/c/clone.c")
+        val binary = cloneLibs.get().file("$abi/libnbclone.so")
+        inputs.files(source, cloneCompiler)
+        outputs.file(binary)
+        commandLine(cloneCompiler.get().asFile, "--target=${triple}26", "-O2", "-Wall", "-Wextra",
+            "-Werror", "-Wl,-z,max-page-size=16384", source.asFile, "-o", binary.asFile)
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(cloneTools) }
+
 android {
+    ndkVersion = cloneNdk
+    sourceSets.getByName("main").jniLibs.directories.add(cloneLibs.get().asFile.path)
     namespace = "com.machiav3lli.backup"
     compileSdk = 37
     compileSdkMinor = 1
@@ -132,6 +162,8 @@ android {
         includeInBundle = false
     }
     packaging {
+        jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols += "**/libnbclone.so"
         resources {
             excludes += listOf(
                 "/DebugProbesKt.bin",

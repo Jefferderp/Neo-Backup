@@ -13,8 +13,18 @@ PATHS = ['user/{}', 'user_de/{}', 'media/{}/Android/data', 'media/{}/Android/obb
 
 
 class CloneTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory(dir=Path.cwd())
+        cls.addClassCleanup(build.cleanup)
+        cls.helper = str(Path(build.name) / 'nbclone')
+        subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror',
+                        str(SCRIPT.parents[3] / 'c/clone.c'), '-o', cls.helper], check=True)
+
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        # Use the OS temporary filesystem: FUSE workspace mounts may lack
+        # renameat2(RENAME_NOREPLACE), which the production helper requires.
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.mock('pm', '''
@@ -62,29 +72,61 @@ exec /bin/mkdir "$@"''')
     fi ;;
   df) if [ -n "$RACE" ]; then touch installed; fi
       echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
-      echo "/dev/test 9999999999 4096 ${AVAIL_KB:-1048576} 1% /data"
+      echo "/dev/test ${CAPACITY:-9999999999} ${USED:-4096} ${AVAIL_KB:-1048576} 1% /data"
       if [ -n "$DF_FAILS" ]; then exit 1; fi; exit 0 ;;
   chown) exit 0 ;;
-  mv) if [ "$2" = -nT ]; then shift; fi
+  move)
       case "$2" in
         */user/10/*/new/.hidden*) if [ -n "$COLLISION" ]; then
             dest=$3
             if [ -d "$dest" ]; then dest=$dest/${2##*/}; fi
-            echo late > "$dest"
+            case "$COLLISION" in
+              link) ln -s not-found "$dest" ;;
+              open) printf late > "$HOLD/late" ;;
+              extra) printf late > "${dest%/*}/unrelated" ;;
+              absent) mkdir -p data/media/10/Android/obb/org.example.app &&
+                      printf late > data/media/10/Android/obb/org.example.app/late ;;
+              *) echo late > "$dest" ;;
+            esac && touch injected
         fi ;;
       esac
       if [ -n "$LATE_DATA" ] && [ "${2%/cache}" != "$2" ]; then
         touch "$2/late"
       fi
       case "$2" in
+        */user_de/10/*/old/stale)
+            # External trees have already been retracted and checked.
+            if [ -n "$LATE_ROLLBACK" ]; then
+                for dir in data/media/10/Android/*/.nb-clone.*/new/dir; do
+                    printf late > "$dir/late" || exit 1
+                done
+                touch injected
+            fi ;;
         */user_de/*/new/*)
             if [ -n "$NESTED_WRITE" ]; then
-                echo late > data/media/10/Android/obb/org.example.app/dir/late
+                f=data/media/10/Android/obb/org.example.app
+                case "$NESTED_WRITE" in
+                    rename) mv "$f/.hidden file" "$f/renamed" ;;
+                    edit) cp -p "$f/note" snapshot && printf late > "$f/note" && touch -r snapshot "$f/note" ;;
+                    *) echo late > "$f/dir/late" ;;
+                esac && touch injected
                 exit 1
             fi
             if [ -n "$MOVE_ERROR" ]; then touch space_exhausted; exit 1; fi ;;
-      esac ;;
+      esac
+      exec "$NATIVE" "$@" ;;
+  digest|space) exec "$NATIVE" "$@" ;;
+  rm) if [ -n "$CLEANUP_ERROR" ]; then touch injected; exit 1; fi
+      if [ -n "$LATE_CLEANUP" ] && [ ! -f injected ]; then
+          printf late > "$LATE_CLEANUP/late" && touch injected
+      fi ;;
+  sha256sum) if [ -n "$HASH_ERROR" ]; then cat >/dev/null; printf '%064d  -\\n' 0; exit 1; fi ;;
   cp)
+    if [ -n "$SOURCE_CHANGE" ]; then
+        case "$3" in */user_de/0/org.example.app)
+            printf after > data/user/0/org.example.app/state &&
+            printf after > data/user_de/0/org.example.app/state && touch injected ;; esac
+    fi
     if [ -n "$RESTART" ]; then
         /bin/mkdir -p proc/424242
         echo "Uid: $FAKE_UID $FAKE_UID $FAKE_UID $FAKE_UID" > proc/424242/status
@@ -107,7 +149,6 @@ exec /bin/mkdir "$@"''')
     fi
     exit 0 ;;
 esac
-if [ "$1" = -nT ]; then set -- mv "$@"; fi
 if [ -n "$TOYBOX" ]; then exec "$TOYBOX" "$@"; fi
 exec "$@"''')
         (self.root / 'proc/1').mkdir(parents=True)
@@ -127,6 +168,20 @@ exec "$@"''')
     def pair(self, tree):
         return tuple(self.root / 'data' / tree.format(user) / PKG for user in [0, 10])
 
+    def assert_recovery(self, result, exposed):
+        self.assertNotEqual(result.returncode, 0)
+        retained = list(self.root.rglob('.nb-clone.*'))
+        self.assertCountEqual([work.parent for work in retained],
+                              [self.pair(tree)[1].parent for tree in exposed], result.stderr)
+        self.assertCountEqual([line for line in result.stdout.splitlines() if line.startswith('NB_RECOVERY ')],
+                              [f'NB_RECOVERY {work}' for work in retained])
+        for tree in exposed:
+            dst = self.pair(tree)[1]
+            kept, = dst.parent.glob('.nb-clone.*/new/.hidden file')
+            self.assertEqual(kept.read_text(), tree)
+            if tree != PATHS[0]:  # CE may contain the concurrent writer's collision.
+                self.assertFalse((dst / '.hidden file').exists())
+
     def clone(self, target='10', source='0', mode=None, **env):
         self.assertTrue(SCRIPT.exists(), 'Missing clone entry point')
         # Only the sandbox copy may use an alternate data root.
@@ -142,10 +197,10 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', 'box', mode, PKG, source, target, '10123'],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v2', 'box', mode, PKG, source, target, '10123', 'box'],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
-                                       FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
+                                       NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
                               capture_output=True, text=True)
 
     def fake_proc(self, uid):
@@ -153,6 +208,125 @@ exec "$@"''')
         (self.root / 'proc' / '424242' / 'status').write_text(
             f'Name:\tfakeapp\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
         (self.root / 'proc' / '424242' / 'hits').touch()
+
+    def test_source_changed_between_copies(self):
+        (self.root / 'installed').touch()
+        for tree in PATHS[:2]:
+            (self.pair(tree)[0] / 'state').write_text('before')
+        result = self.clone(SOURCE_CHANGE=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        for tree in PATHS:
+            self.assertTrue((self.pair(tree)[1] / 'stale').is_file())
+
+    def test_install_keeps_dangling_link(self):
+        self.fresh()
+        result = self.clone(COLLISION='link')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(os.readlink(self.pair(PATHS[0])[1] / '.hidden file'), 'not-found')
+
+    def test_install_keeps_late_write_via_open_directory(self):
+        self.fresh()
+        cache = self.pair(PATHS[0])[1] / 'cache'
+        fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        result = self.clone(COLLISION='open', HOLD=f'/proc/{os.getpid()}/fd/{fd}')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((cache / 'late').read_bytes(), b'late')
+
+    def test_no_silent_merge(self):
+        self.fresh()
+        result = self.clone(COLLISION='extra')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.pair(PATHS[0])[1] / 'unrelated').read_text(), 'late')
+
+    def test_previously_absent_tree_appears_during_publication(self):
+        self.fresh()
+        src, dst = self.pair(PATHS[3])
+        shutil.rmtree(src)
+        shutil.rmtree(dst)
+        result = self.clone(COLLISION='absent')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((dst / 'late').read_text(), 'late')
+
+    def test_install_write_after_verification_survives_cleanup(self):
+        self.fresh()
+        cache = self.pair(PATHS[0])[1] / 'cache'
+        fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        result = self.clone(LATE_CLEANUP=f'/proc/{os.getpid()}/fd/{fd}')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept, = cache.parent.parent.glob('.nb-clone.*/old/cache/late')
+        self.assertIn(f'NB_CLEANUP {kept.parents[2]}', result.stdout)
+        self.assertEqual(kept.read_text(), 'late')
+
+    def test_failed_hash_with_output_never_authorizes_a_move(self):
+        (self.root / 'installed').touch()
+        result = self.clone(HASH_ERROR=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot verify source', result.stderr)
+        self.assertNotIn('box move', (self.root / 'calls').read_text())
+
+    def test_rollback_keeps_renamed_file_in_new_root(self):
+        (self.root / 'installed').touch()
+        _, dst = self.pair(PATHS[3])
+        shutil.rmtree(dst)
+        result = self.clone(NESTED_WRITE='rename')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        kept, = dst.parent.glob('.nb-clone.*/new/renamed')
+        self.assertEqual(kept.read_text(), PATHS[3])
+        self.assertIn(f'Retracted tree changed or cannot be verified: {kept.parent}', result.stderr)
+        self.assertIn(f'NB_RECOVERY {kept.parents[1]}', result.stdout)
+
+    def test_rollback_keeps_modified_bytes_despite_preserved_time(self):
+        (self.root / 'installed').touch()
+        src, dst = self.pair(PATHS[3])
+        (src / 'note').write_text('good')
+        result = self.clone(NESTED_WRITE='edit')
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        kept, = dst.parent.glob('.nb-clone.*/new/note')
+        self.assertEqual(kept.read_text(), 'late')
+        self.assertIn(f'Retracted tree changed or cannot be verified: {kept.parent}', result.stderr)
+        self.assertIn(f'NB_RECOVERY {kept.parents[1]}', result.stdout)
+        self.assertEqual((dst / 'stale').read_text(), 'old')
+
+    def test_commit_survives_cleanup_failure(self):
+        (self.root / 'installed').touch()
+        result = self.clone(CLEANUP_ERROR=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        for tree in PATHS:
+            self.assertTrue((self.pair(tree)[1] / '.hidden file').exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('NB_COMMITTED', result.stdout)
+        self.assertIn('NB_CLEANUP ', result.stdout)
+
+    def test_displaced_data_retained_after_verified_clone(self):
+        (self.root / 'installed').touch()
+        result = self.clone()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for tree in PATHS:
+            _, dst = self.pair(tree)
+            kept, = dst.parent.glob('.nb-clone.*/old/stale')
+            self.assertEqual(kept.read_text(), 'old')
+            self.assertEqual(kept.parents[1].stat().st_mode & 0o777, 0o700)
+            self.assertIn(f'NB_BACKUP {kept.parents[1]}', result.stdout)
+        self.assertNotIn('NB_CLEANUP', result.stdout)
+
+    def test_impossible_df(self):
+        self.fresh()
+        for capacity, used, available in [(10, 9, 1048576), (100, 51, 50), (5000000000, 4999999999, 42),
+                                          (9999999999999999, 0, 9007199254740992)]:
+            result = self.clone(CAPACITY=capacity, USED=used, AVAIL_KB=available)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Cannot determine free space', result.stderr)
+        self.assertNotIn('install-existing', (self.root / 'calls').read_text())
 
     def test_preview_is_read_only_and_distinguishes_install_from_replace(self):
         for expected in ('install', 'replace'):
@@ -162,7 +336,7 @@ exec "$@"''')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), [expected, '20'])
             calls = (self.root / 'calls').read_text()
-            for command in ('install-existing', 'force-stop', 'mktemp', 'box cp', 'box mv'):
+            for command in ('install-existing', 'force-stop', 'mktemp', 'box cp', 'box move'):
                 self.assertNotIn(command, calls)
             self.assertEqual((self.pair(PATHS[0])[1] / 'stale').read_text(), 'old')
 
@@ -235,7 +409,7 @@ exec "$@"''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Review', result.stderr)
         self.assertEqual(saved.read_text(), 'user data')
-        self.assertNotIn('box mv', (self.root / 'calls').read_text())
+        self.assertNotIn('box move', (self.root / 'calls').read_text())
 
     def test_no_clobber_at_publication_and_rollback(self):
         self.fresh()
@@ -246,14 +420,16 @@ exec "$@"''')
         self.assertEqual((dst / '.hidden file').read_text(), 'late\n')
         self.assertFalse((dst / 'earlier').exists())
         self.assertTrue((dst / 'cache').is_dir())
-        self.assertFalse(list(self.root.rglob('.nb-clone.*')))
+        self.assert_recovery(result, PATHS)
+        earlier, = dst.parent.glob('.nb-clone.*/new/earlier')
+        self.assertEqual(earlier.read_text(), 'staged')
 
     def test_data_created_during_install_swap_is_not_discarded(self):
         self.fresh()
         result = self.clone(LATE_DATA=1)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.pair(PATHS[0])[1] / 'cache/late').exists())
-        self.assertFalse(list(self.root.rglob('.nb-clone.*')))
+        self.assert_recovery(result, PATHS[1:])
 
     def test_malformed_free_space_aborts(self):
         self.fresh()
@@ -268,7 +444,7 @@ exec "$@"''')
         self.assertIn('still running', result.stderr)
         calls = (self.root / 'calls').read_text()
         self.assertIn('box cp', calls)
-        self.assertNotIn('box mv', calls)
+        self.assertNotIn('box move', calls)
         self.assertFalse(list(self.root.rglob('.nb-clone.*')))
 
     def test_missing_or_partial_proc_is_not_evidence_of_exit(self):
@@ -373,7 +549,27 @@ exec "$@"''')
             else:
                 self.assertEqual((dst / 'stale').read_text(), 'old')
                 self.assertFalse((dst / '.hidden file').exists())
-        self.assertFalse(list(self.root.rglob('.nb-clone.*')))
+        # DE entered swapping before the failed move; CE never did.
+        self.assert_recovery(result, PATHS[1:4])
+
+    def test_write_after_retraction_check_survives_rollback(self):
+        (self.root / 'installed').touch()
+        shutil.rmtree(self.pair(PATHS[2])[1])
+        for tree in PATHS[2:4]:
+            (self.pair(tree)[0] / 'dir').mkdir()
+        result = self.clone(MOVE_ERROR=1, LATE_ROLLBACK=1)
+        self.assertTrue((self.root / 'injected').exists(), result.stderr)
+        self.assert_recovery(result, PATHS[1:])
+        self.assertNotIn('Retracted tree changed', result.stderr)
+        calls = (self.root / 'calls').read_text().splitlines()
+        for tree in PATHS[2:4]:
+            dst = self.pair(tree)[1]
+            new, = dst.parent.glob('.nb-clone.*/new')
+            self.assertEqual(calls.count(f'box digest {new} box'), 2)  # staging and retraction
+            self.assertEqual((new / 'dir/late').read_text(), 'late')
+            self.assertFalse((dst / 'dir').exists())
+        self.assertFalse(self.pair(PATHS[2])[1].exists())
+        self.assertEqual((self.pair(PATHS[3])[1] / 'stale').read_text(), 'old')
 
     def test_refuse_invalid_target_or_locked_profile(self):
         for target in ['0', '-1', '00', '2;id']:
@@ -407,7 +603,7 @@ exec "$@"''')
         self.assertTrue((self.pair(PATHS[0])[1] / 'recreated').exists())
         for tree in PATHS[1:]:
             self.assertTrue((self.pair(tree)[1] / 'stale').exists())
-        self.assertNotIn('box mv', (self.root / 'calls').read_text())
+        self.assertNotIn('box move', (self.root / 'calls').read_text())
         self.assertFalse(list(self.root.rglob('.nb-clone.*')))
 
     def test_copy_failure_preserves_existing_target(self):

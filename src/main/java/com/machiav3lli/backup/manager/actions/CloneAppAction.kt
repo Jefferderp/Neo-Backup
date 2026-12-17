@@ -2,12 +2,14 @@ package com.machiav3lli.backup.manager.actions
 
 import android.os.Process
 import com.machiav3lli.backup.BuildConfig
+import com.machiav3lli.backup.NeoApp
 import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.plugins.InternalShellScriptPlugin
 import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.quote
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.runAsRoot
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.utilBoxQ
+import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,12 +98,52 @@ object CloneAppAction {
         val preview: Preview,
     )
 
-    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Preview =
-        invokeScript(pkg, route, appId, "--preview")
-            .let { lines -> checkNotNull(parsePreview(lines)) { "Cannot verify destination package" } }
+    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Preview {
+        val result = invokeScript(pkg, route, appId, "--preview")
+        check(result.isSuccess) { result.err.joinToString("\n").ifBlank { "Preview failed (exit ${result.code})" } }
+        return checkNotNull(parsePreview(result.out)) { "Cannot verify destination package" }
+    }
 
-    suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation) {
-        invokeScript(pkg, route, appId, confirmed.argument)
+    sealed interface Outcome {
+        data class Committed(
+            val backups: List<String> = emptyList(),
+            val cleanup: List<String> = emptyList(),
+        ) : Outcome
+        data class Failed(val detail: String?) : Outcome
+        data class RecoveryRequired(val paths: List<String>, val detail: String?) : Outcome
+    }
+
+    internal fun parseOutcome(code: Int, out: List<String>, err: List<String>): Outcome {
+        val backups = mutableListOf<String>()
+        val cleanup = mutableListOf<String>()
+        val recovery = mutableListOf<String>()
+        var commits = 0
+        var malformed = false
+        // pm may also write informational lines to stdout.
+        for (line in out) {
+            when {
+                line == "NB_COMMITTED" -> commits++
+                line.startsWith("NB_BACKUP /") -> backups += line.substringAfter(' ')
+                line.startsWith("NB_CLEANUP /") -> cleanup += line.substringAfter(' ')
+                line.startsWith("NB_RECOVERY /") -> recovery += line.substringAfter(' ')
+                line.startsWith("NB_") -> malformed = true
+            }
+        }
+        if (code == 0 && commits == 1 && recovery.isEmpty() && !malformed) {
+            return Outcome.Committed(backups, cleanup)
+        }
+        val detail = err.joinToString("\n").takeIf { it.isNotBlank() }
+        val paths = recovery + backups + cleanup
+        // A lost shell or contradictory result is not evidence of a safe rollback.
+        if (code in 1..125 && commits == 0 && paths.isEmpty() && !malformed) {
+            return Outcome.Failed(detail ?: "Exit $code")
+        }
+        return Outcome.RecoveryRequired(paths, detail)
+    }
+
+    suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation): Outcome {
+        val result = invokeScript(pkg, route, appId, confirmed.argument)
+        return parseOutcome(result.code, result.out, result.err)
     }
 
     /** Free bytes on the data partition that holds every profile's app storage. */
@@ -118,10 +160,12 @@ object CloneAppAction {
     internal fun parseFreeBytes(success: Boolean, lines: List<String>): Long? {
         if (!success || lines.size != 2 || !dfHeader.matches(lines[0].trim())) return null
         val (total, used, available, percent) = dfRow.matchEntire(lines[1].trim())?.destructured ?: return null
-        val blocks = total.toLongOrNull() ?: return null
-        val taken = used.toLongOrNull() ?: return null
-        val free = available.toLongOrNull() ?: return null
-        if (percent.toIntOrNull() !in 0..100 || free > blocks - taken || free > Long.MAX_VALUE / 1024) return null
+        // Match the shell's canonical decimal bounds before doing arithmetic.
+        if (listOf(total, used, available, percent).any { it.length > 16 || it.length > 1 && it[0] == '0' }) return null
+        val blocks = total.toLong()
+        val taken = used.toLong()
+        val free = available.toLong()
+        if (blocks == 0L || percent.toLong() > 100 || free > blocks - taken || free > Long.MAX_VALUE / 1024) return null
         return free * 1024
     }
 
@@ -130,7 +174,7 @@ object CloneAppAction {
         route: CloneProfiles.Resolved,
         expectedAppId: Int,
         mode: String,
-    ): List<String> = withContext(Dispatchers.IO) {
+    ): Shell.Result = withContext(Dispatchers.IO) {
         cloneLock.withLock {
             require(route.ids.resolve(profiles()) == route) { "Clone profiles changed" }
             val (source, target) = route.ids
@@ -140,12 +184,9 @@ object CloneAppAction {
             val script = checkNotNull(InternalShellScriptPlugin.findScript("clone")) {
                 "Clone script not available"
             }
-            val command = "sh ${quote(script)} $utilBoxQ $mode ${quote(pkg)} $source $target $appId"
-            val result = runAsRoot(command, throwFail = false)
-            check(result.isSuccess) {
-                result.err.joinToString("\n").ifBlank { "Clone failed (exit ${result.code})" }
-            }
-            result.out
+            val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
+            val command = "sh ${quote(script)} --v2 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
+            runAsRoot(command, throwFail = false)
         }
     }
 }

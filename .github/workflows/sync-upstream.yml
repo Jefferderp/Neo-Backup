@@ -86,9 +86,18 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
+          if [[ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y mksh toybox
           python3 src/test/clone_profile.py
+          CLONE_SHELL="$(command -v mksh)" TOYBOX="$(command -v toybox)" python3 src/test/clone_profile.py
           ./gradlew --no-daemon --max-workers=2 -PforkBuild="$BUILD" testDebugUnitTest assembleRelease
           cp build/outputs/apk/release/*.apk unsigned.apk
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            unzip -p unsigned.apk "lib/$abi/libnbclone.so" | cmp - "build/generated/clone/jniLibs/$abi/libnbclone.so" || exit 1
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned

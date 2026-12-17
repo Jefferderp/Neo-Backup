@@ -2,6 +2,7 @@ package com.machiav3lli.backup.manager.actions
 
 import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Operation
+import com.machiav3lli.backup.manager.actions.CloneAppAction.Outcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -9,6 +10,51 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class CloneAppActionTest {
+    private val ce = "/data/user/0/.nb-clone.Abc12345"
+    private val de = "/data/user_de/0/.nb-clone.Def56789"
+
+    @Test
+    fun `commit with retained previous data is not a cleanup warning`() {
+        val out = listOf("Package org.example installed for user: 0", "NB_COMMITTED", "NB_BACKUP $ce", "NB_BACKUP $de")
+        assertEquals(Outcome.Committed(backups = listOf(ce, de)), CloneAppAction.parseOutcome(0, out, emptyList()))
+        assertEquals(Outcome.Committed(), CloneAppAction.parseOutcome(0, listOf("NB_COMMITTED"), emptyList()))
+    }
+
+    @Test
+    fun `cleanup warnings and rollback paths are independent on commit`() {
+        val out = listOf("NB_COMMITTED", "NB_CLEANUP $ce", "NB_BACKUP $de")
+        assertEquals(Outcome.Committed(backups = listOf(de), cleanup = listOf(ce)),
+            CloneAppAction.parseOutcome(0, out, listOf("rmdir failed")))
+    }
+
+    @Test
+    fun `failure preserves diagnostics and incomplete rollback exposes every path`() {
+        val err = listOf("copy failed", "destination changed")
+        assertEquals(Outcome.Failed(err.joinToString("\n")), CloneAppAction.parseOutcome(1, emptyList(), err))
+        assertEquals(Outcome.RecoveryRequired(listOf(ce, de), err.joinToString("\n")),
+            CloneAppAction.parseOutcome(1, listOf("NB_RECOVERY $ce", "NB_RECOVERY $de"), err))
+    }
+
+    @Test
+    fun `signal and lost shell statuses require recovery unlike ordinary failures`() {
+        fun parse(code: Int) = CloneAppAction.parseOutcome(code, emptyList(), emptyList())
+        for (code in listOf(137, -1, 126)) {
+            assertTrue(parse(code) is Outcome.RecoveryRequired, "Exit $code")
+        }
+        assertEquals(Outcome.Failed("Exit 125"), parse(125))
+    }
+
+    @Test
+    fun `missing or conflicting commit evidence requires inspection instead of continuing`() {
+        for (out in listOf(emptyList(), listOf("pm: NB_COMMITTED"), listOf("NB_COMMITTED "),
+            listOf("NB_COMMITTED", "NB_COMMITTED"), listOf("NB_COMMITTED", "NB_RECOVERY $ce"),
+            listOf("NB_COMMITTED", "NB_BACKUP relative"))) {
+            assertTrue(CloneAppAction.parseOutcome(0, out, emptyList()) is Outcome.RecoveryRequired, out.toString())
+        }
+        val partial = CloneAppAction.parseOutcome(1, listOf("NB_COMMITTED", "NB_BACKUP $ce"), emptyList())
+        assertEquals(listOf(ce), (partial as Outcome.RecoveryRequired).paths)
+    }
+
     @Test
     fun `only an unambiguous preview can authorize the corresponding action`() {
         assertEquals(Operation.INSTALL, CloneAppAction.parsePreview(listOf("install 0"))?.operation)
@@ -49,8 +95,22 @@ class CloneAppActionTest {
             assertNull(parse(header, bad), bad)
         }
         for (value in listOf("", "-1", "+1", "0.5", "abc", "9007199254740992", "999999999999999999999")) {
-            assertNull(parse(header, "/dev/test 9223372036854775807 0 $value 0% /data"), value)
+            assertNull(parse(header, "/dev/test 9999999999999999 0 $value 0% /data"), value)
         }
+    }
+
+    @Test
+    fun `df accepts only canonical bounded quantities and a consistent nonzero total`() {
+        fun parse(fields: String) = CloneAppAction.parseFreeBytes(true, listOf(
+            "Filesystem 1K-blocks Used Available Use% Mounted on", "/dev/block/dm-1 $fields /data",
+        ))
+        assertEquals(9_007_199_254_740_991L * 1024, parse("9007199254740991 0 9007199254740991 0%"))
+        assertEquals(0L, parse("9999999999999999 9999999999999999 0 100%"))
+        for (bad in listOf(
+            "0 0 0 0%", "01 0 1 0%", "1 00 1 0%", "1 1 00 100%", "1 0 1 00%", "1 1 0 101%",
+            "10000000000000000 0 1 0%", "9999999999999999 0 9007199254740992 0%",
+            "9999999999999999 9999999999999999 1 100%", "5 4 2 80%",
+        )) assertNull(parse(bad), bad)
     }
 
     private val users = listOf(

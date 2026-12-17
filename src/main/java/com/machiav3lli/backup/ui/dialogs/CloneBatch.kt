@@ -2,6 +2,7 @@ package com.machiav3lli.backup.ui.dialogs
 
 import com.machiav3lli.backup.data.preferences.CloneProfiles.Resolved
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Item
+import com.machiav3lli.backup.manager.actions.CloneAppAction.Outcome
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Preview
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -9,11 +10,11 @@ import kotlinx.coroutines.sync.withLock
 
 internal object CloneBatch {
     enum class Skip { INELIGIBLE, UNAVAILABLE }
-    enum class Problem { ROUTE, IDENTITY, OPERATION, PREFLIGHT, TRANSFER, STORAGE, NOT_CONFIRMED }
+    enum class Problem { ROUTE, IDENTITY, OPERATION, PREFLIGHT, STORAGE, NOT_CONFIRMED }
 
     data class Report(
         val route: Resolved,
-        val completed: List<String>,
+        val outcomes: Map<String, Outcome>,
         val failed: String?,
         val unattempted: List<String>,
         val skipped: Map<String, Skip>,
@@ -45,7 +46,7 @@ internal object CloneBatch {
             }
             false
         }
-        if (ready.isEmpty()) return Report(route, emptyList(), null, emptyList(), skipped, null)
+        if (ready.isEmpty()) return Report(route, emptyMap(), null, emptyList(), skipped, null)
         var active: String? = null
         return try {
             val items = ready.map { app ->
@@ -58,7 +59,7 @@ internal object CloneBatch {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Report(route, emptyList(), active, ready.map { it.pkg }.filterNot { it == active },
+            Report(route, emptyMap(), active, ready.map { it.pkg }.filterNot { it == active },
                 skipped, Problem.PREFLIGHT, e.message)
         }
     }
@@ -72,14 +73,13 @@ internal object CloneBatch {
         sourceApps: suspend () -> Map<String, Int>,
         preview: suspend (Item) -> Preview,
         freeBytes: suspend () -> Long?,
-        transfer: suspend (Item) -> Unit,
+        transfer: suspend (Item) -> Outcome,
     ): Report = batchLock.withLock {
-        val completed = mutableListOf<String>()
+        val outcomes = linkedMapOf<String, Outcome>()
         var active: String? = null
-        var phase = Problem.PREFLIGHT
         fun report(problem: Problem?, detail: String? = null, storage: CloneBatchPlanner.Plan? = null) = Report(
-            request.route, completed, active,
-            request.items.drop(completed.size).map { it.pkg }.filterNot { it == active },
+            request.route, outcomes, active,
+            request.items.drop(outcomes.size).map { it.pkg }.filterNot { it == active },
             request.skipped, problem, detail, storage,
         )
 
@@ -99,19 +99,23 @@ internal object CloneBatch {
             if (currentRoute() != request.route) return report(Problem.ROUTE)
             val plan = CloneBatchPlanner.plan(fresh, freeBytes())
             if (plan.blocked != null) return report(Problem.STORAGE, storage = plan)
-
-            phase = Problem.TRANSFER
-            for (item in request.items) {
-                active = item.pkg
-                transfer(item)
-                completed += item.pkg
-            }
-            active = null
-            report(null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            report(phase, e.message)
+            return report(Problem.PREFLIGHT, e.message)
         }
+
+        for (item in request.items) {
+            val outcome = try {
+                transfer(item)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Outcome.Failed(e.message)
+            }
+            outcomes[item.pkg] = outcome
+            if (outcome !is Outcome.Committed) break
+        }
+        report(null)
     }
 }

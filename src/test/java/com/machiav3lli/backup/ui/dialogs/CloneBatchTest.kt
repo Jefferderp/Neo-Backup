@@ -3,6 +3,7 @@ package com.machiav3lli.backup.ui.dialogs
 import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Item
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Operation
+import com.machiav3lli.backup.manager.actions.CloneAppAction.Outcome
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Preview
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -28,7 +29,7 @@ class CloneBatchTest {
         apps: Map<String, Int> = inventory,
         preview: (Item) -> Preview = { it.preview },
         free: Long? = 6144,
-        run: (Item) -> Unit = {},
+        run: (Item) -> Outcome = { Outcome.Committed() },
     ) = runBlocking {
         CloneBatch.execute(request,
             currentRoute = { current },
@@ -43,9 +44,9 @@ class CloneBatchTest {
     fun `repreview every app and check fresh aggregate immediately before running in order`() {
         val report = execute()
         assertEquals(listOf("preview a", "preview b", "preview c", "df", "run a", "run b", "run c"), events)
-        assertEquals(listOf("a", "b", "c"), report.completed)
+        assertEquals(inventory.mapValues { Outcome.Committed() }, report.outcomes)
         assertEquals(skipped, report.skipped)
-        assertNull(report.failed)
+        assertNull(report.problem)
         assertTrue(report.unattempted.isEmpty())
     }
 
@@ -66,7 +67,7 @@ class CloneBatchTest {
     fun `acceptance for one replacement does not cover operation changes on another app`() {
         val replacements = items.map { if (it.pkg == "a") it.copy(preview = Preview(Operation.REPLACE, 1)) else it }
         val request = review.copy(items = replacements)
-        assertTrue(execute(request).completed.isEmpty())
+        assertTrue(execute(request).outcomes.isEmpty())
         assertTrue(events.isEmpty())
         val approved = request.copy(overwriteAccepted = true)
         for (changed in listOf("a", "c")) {
@@ -77,7 +78,7 @@ class CloneBatchTest {
             assertEquals(CloneBatch.Problem.OPERATION, result.problem)
             assertTrue(events.none { it.startsWith("run") })
         }
-        assertEquals(listOf("a", "b", "c"), execute(approved).completed)
+        assertEquals(listOf("a", "b", "c"), execute(approved).outcomes.keys.toList())
     }
 
     @Test
@@ -100,17 +101,44 @@ class CloneBatchTest {
         assertEquals(CloneBatch.Problem.PREFLIGHT, result.problem)
         assertEquals(listOf("a", "c"), result.unattempted)
         assertEquals(skipped, result.skipped)
-        assertTrue(result.completed.isEmpty())
+        assertTrue(result.outcomes.isEmpty())
         assertTrue(events.none { it.startsWith("run") })
     }
 
     @Test
-    fun `stop at first transfer failure and retain each outcome and failure detail`() {
-        val result = execute(run = { if (it.pkg == "b") error("copy failed") })
-        assertEquals(listOf("a"), result.completed)
-        assertEquals("b", result.failed)
-        assertEquals("copy failed", result.detail)
-        assertEquals(CloneBatch.Problem.TRANSFER, result.problem)
+    fun `continue after cleanup warning and retain previous data paths per app`() {
+        val first = Outcome.Committed(backups = listOf("/data/previous"))
+        val second = Outcome.Committed(cleanup = listOf("/data/work"))
+        val result = execute {
+            when (it.pkg) {
+                "a" -> first
+                "b" -> second
+                else -> Outcome.Committed()
+            }
+        }
+        assertEquals(mapOf("a" to first, "b" to second, "c" to Outcome.Committed()), result.outcomes)
+        assertTrue(result.unattempted.isEmpty())
+        assertNull(result.problem)
+    }
+
+    @Test
+    fun `failure or manual recovery stops after earlier commit with warning`() {
+        val first = Outcome.Committed(cleanup = listOf("/data/work"))
+        val recovery = Outcome.RecoveryRequired(listOf("/data/one", "/data/two"), "rollback incomplete")
+        for (stop in listOf(Outcome.Failed("copy failed"), recovery)) {
+            events.clear()
+            val result = execute { if (it.pkg == "a") first else stop }
+            assertEquals(mapOf("a" to first, "b" to stop), result.outcomes)
+            assertEquals(listOf("c"), result.unattempted)
+            assertEquals(skipped, result.skipped)
+            assertEquals("run b", events.last())
+        }
+    }
+
+    @Test
+    fun `exception before script invocation is a transfer failure`() {
+        val result = execute { if (it.pkg == "b") error("copy failed") else Outcome.Committed() }
+        assertEquals(mapOf("a" to Outcome.Committed(), "b" to Outcome.Failed("copy failed")), result.outcomes)
         assertEquals(listOf("c"), result.unattempted)
         assertEquals(skipped, result.skipped)
         assertEquals("run b", events.last())

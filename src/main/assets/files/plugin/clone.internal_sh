@@ -2,8 +2,11 @@
 # Run in a separate root shell. All paths are derived here, never from a backup.
 set -eu
 umask 077
+# Do not run a cached older client or let a new client run an older script.
+[ "$#" = 8 ] && [ "$1" = --v2 ] || exit 2
+shift
 box=$1
-# An older script rejects the flag as an invalid package, even for preview.
+helper=$7
 mode=$2
 pkg=$3
 source_id=$4
@@ -172,19 +175,23 @@ unknown_space() { fail 'Cannot determine free space'; }
 check_space() {
     space=$("$box" df -Pk "$base/user") || unknown_space
     {
-        read -r header || unknown_space
+        read -r fs units used_col avail_col cap_col mounted suffix extra_header || unknown_space
         read -r device capacity used avail_kib percent mount extra || unknown_space
         if read -r _; then unknown_space; fi
     } <<EOF
 $space
 EOF
-    case "$header" in Filesystem*Used*Available*Mounted*) ;; *) unknown_space ;; esac
-    case "$percent" in [0-9]%|[0-9][0-9]%|100%) ;; *) unknown_space ;; esac
+    [ "$fs $used_col $avail_col $mounted" = 'Filesystem Used Available Mounted' ] || unknown_space
+    case "$units" in 1024-blocks|1K-blocks) ;; *) unknown_space ;; esac
+    case "$cap_col" in Capacity|Use%) ;; *) unknown_space ;; esac
+    case "$suffix$extra_header" in ''|on) ;; *) unknown_space ;; esac
+    case "$percent" in [0-9]%|[1-9][0-9]%|100%) ;; *) unknown_space ;; esac
     if [ -z "$device" ] || [ "$mount" != /data ] || [ -n "$extra" ]; then unknown_space; fi
     for count in "$capacity" "$used" "$avail_kib"; do
         case "$count" in ''|*[!0-9]*|0?*) unknown_space ;; esac
         [ "${#count}" -le 16 ] || unknown_space
     done
+    "$helper" space "$capacity" "$used" "$avail_kib" || unknown_space
     need_kib=$((data_kib * 2))
     # df may report more than INT_MAX KiB. Compare canonical decimal strings
     # by length then lexicographically; never evaluate free space as an integer.
@@ -264,13 +271,9 @@ check_space
 scan_processes
 [ -z "$running" ] || fail "$running app restarted before staging"
 
-# A skipped mv -n can return success. Confirm the source name is gone too.
+# One kernel operation, no stat/rename race and no cross-device copy fallback.
 move_new() {
-    "$box" mv -nT "$1" "$2" || return 1
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        echo 'Destination changed during publication. Review the clone again.' >&2
-        return 1
-    fi
+    "$helper" move "$1" "$2"
 }
 
 # Never rename the package manager's CE/DE roots: Android tracks their inodes.
@@ -293,14 +296,17 @@ work_dirs=
 created=
 swapping=
 committed=false
-# Directory renames preserve mtime. Compare descendants, not the staging
-# root whose immediate entries are moved individually. If a concurrent writer
-# added anything, or verification fails, retain the tree for manual recovery.
+# No pathnames are parsed from the hashed stream. A hash covers the complete
+# tree including dotfiles, empty directories, link targets and arbitrary bytes.
 inventory() {
-    "$box" find "$work/new" -mindepth 1 -exec "$box" stat -c '%d:%i:%s:%y' '{}' +
+    digest=$("$helper" digest "$1" "$box") || return 1
+    digest=${digest%% *}
+    case "$digest" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#digest}" = 64 ] || return 1
+    echo "$digest"
 }
 unchanged() {
-    inventory > "$work/after" && "$box" cmp -s "$work/before" "$work/after"
+    actual=$(inventory "$1") && expected=$("$box" cat "$work/before") && [ "$actual" = "$expected" ]
 }
 recover() {
     if [ -d "$work/removed" ]; then
@@ -311,7 +317,6 @@ recover() {
         *" $work "*)
             if [ ! -d "$work/new" ] && [ -d "$dst" ]; then
                 move_new "$dst" "$work/new" || return 1
-                unchanged || return 1
             fi
             return 0 ;;
     esac
@@ -324,21 +329,58 @@ recover() {
                 move_new "$dst/$name" "$work/new/$name" || return 1
             done ;;
     esac
-    if [ -d "$work/old" ]; then move_contents "$work/old" "$dst" || return 1; fi
-    case " $swapping " in *" $work "*) unchanged || return 1 ;; esac
+    if [ -d "$work/old" ]; then
+        move_contents "$work/old" "$dst" || return 1
+        # A failed glob/stat must not let cleanup discard unrestored entries.
+        "$box" rmdir "$work/old" || return 1
+    fi
 }
 
+rollback_work() {
+    recover || return 1
+    case " $created $swapping " in
+        *" $work "*)
+            # A writer can still use an open fd after retraction and even
+            # after a matching digest. Verify for diagnostics, never deletion.
+            unchanged "$work/new" || echo "Retracted tree changed or cannot be verified: $work/new" >&2
+            return 1 ;;
+        *) "$box" rm -rf "$work" ;;
+    esac
+}
+
+# Never recursively delete a displaced tree. Even an empty directory can
+# receive a write via an open fd. rmdir is atomic with respect to that write.
+finish_work() {
+    "$box" rm -rf "$work/partial" || return 1
+    if [ -d "$work/new" ]; then "$box" rmdir "$work/new" || return 1; fi
+    for previous in "$work/old" "$work/removed"; do
+        [ -d "$previous" ] || continue
+        if [ "$mode" = --install ]; then
+            "$box" find "$previous" -depth -type d -exec "$box" rmdir '{}' + || return 1
+            [ ! -d "$previous" ] || return 1
+        else
+            # Keep even a removed empty external root: its absence is a change.
+            if [ "$previous" = "$work/old" ] && "$box" rmdir "$previous" 2>/dev/null; then continue; fi
+            echo "NB_BACKUP $work"
+            return 0
+        fi
+    done
+    "$box" rm -f "$work/before" "$work/info" && "$box" rmdir "$work"
+}
 cleanup() {
     status=$?
     trap - EXIT
+    trap '' HUP INT TERM
+    if $committed; then status=0; fi
     for work in $work_dirs; do
         dst=${work%/*}/$pkg
-        if ! $committed && ! recover; then
+        if $committed; then
+            finish_work || echo "NB_CLEANUP $work"
+        elif ! rollback_work; then
             echo "Recovery needed: $work" >&2
+            echo "NB_RECOVERY $work"
             status=1
-            continue
         fi
-        "$box" rm -rf "$work" || status=1
     done
     exit "$status"
 }
@@ -367,6 +409,7 @@ directory_id() {
 }
 
 roots=
+absent_roots=
 for kind in user user_de data obb media; do
     case "$kind" in
         user|user_de)
@@ -390,6 +433,8 @@ for kind in user user_de data obb media; do
                 verify_absent "$dst"
                 if [ ! -d "$src" ]; then
                     verify_absent "$src"
+                    roots="$roots $src:absent $dst:absent"
+                    absent_roots="$absent_roots $src $dst"
                     continue
                 fi
             fi
@@ -412,7 +457,19 @@ for kind in user user_de data obb media; do
     roots="$roots $src:$src_id $dst:$dst_id"
     work=$("$box" mktemp -d "${dst%/*}/.nb-clone.XXXXXXXX")
     work_dirs="$work $work_dirs"
+    # Record all five source inventories before making the first copy.
+    echo "$kind $src $dst ${owner:-none}" > "$work/info"
     if [ -d "$src" ]; then
+        inventory "$src" > "$work/before" || fail "Cannot verify source: $src"
+    fi
+done
+
+# Stage in discovery order; publish in reverse so CE storage changes last.
+stage_dirs=
+for work in $work_dirs; do stage_dirs="$work $stage_dirs"; done
+for work in $stage_dirs; do
+    read -r kind src dst owner < "$work/info"
+    if [ -f "$work/before" ]; then
         mkdir "$work/old" "$work/partial"
         "$box" cp -a "$src" "$work/new"
         "$box" chown -Rh "$owner" "$work/new"
@@ -425,7 +482,7 @@ for kind in user user_de data obb media; do
         fi
         reference=$dst
         if [ ! -d "$reference" ]; then reference=${dst%/*}; fi
-        inventory > "$work/before" || fail "Cannot record staged files: $src"
+        unchanged "$work/new" || fail "Staged copy differs from source: $src"
         label=$(ls -Zd "$reference")
         label=${label%% *}
         case "$label" in
@@ -438,6 +495,18 @@ for kind in user user_de data obb media; do
     fi
 done
 
+# Close the entire snapshot interval: never compare just the tree being copied.
+verify_source() {
+    for work in $work_dirs; do
+        read -r kind src dst owner < "$work/info"
+        if [ -f "$work/before" ]; then
+            unchanged "$src" || fail "Source changed during clone: $src"
+        else
+            verify_absent "$src"
+        fi
+    done
+}
+verify_source
 # No data is replaced until every copy, permission change and relabel succeeds.
 unlocked "$source_id"
 unlocked "$target_id"
@@ -466,7 +535,7 @@ for work in $work_dirs; do
     dst=${work%/*}/$pkg
     [ ! -L "$dst" ] || fail "Unsafe destination: $dst"
     if [ ! -d "$work/new" ]; then
-        "$box" mv "$dst" "$work/removed"
+        move_new "$dst" "$work/removed"
         if [ "$mode" = --install ]; then check_empty "$work/removed"; fi
     elif [ ! -d "$dst" ]; then
         created="$work $created"
@@ -479,4 +548,24 @@ for work in $work_dirs; do
         move_contents "$work/new" "$dst"
     fi
 done
+# Keep the original entries in place for rollback through final verification.
+verify_source
+for work in $work_dirs; do
+    dst=${work%/*}/$pkg
+    if [ -d "$work/removed" ]; then
+        verify_absent "$dst"
+    else
+        unchanged "$dst" || fail "Destination changed during clone: $dst"
+    fi
+    if [ "$mode" = --install ]; then
+        for previous in "$work/old" "$work/removed"; do
+            if [ -d "$previous" ]; then check_empty "$previous"; fi
+        done
+    fi
+done
+for dir in $absent_roots; do verify_absent "$dir"; done
+scan_processes
+[ -z "$running" ] || fail "$running app restarted during publication"
+trap '' HUP INT TERM
 committed=true
+echo NB_COMMITTED

@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -40,6 +41,7 @@ import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Item
+import com.machiav3lli.backup.manager.actions.CloneAppAction.Outcome
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Preview
 import com.machiav3lli.backup.ui.dialogs.CloneBatch.Candidate
 import com.machiav3lli.backup.ui.pages.pref_cloneProfiles
@@ -171,9 +173,9 @@ internal class CloneViewModel : ViewModel() {
 
 @Composable
 internal fun CloneDialog(model: CloneViewModel) {
-    // Cancel pending lookups when leaving Home; dismiss() preserves running clones.
+    // Cancel lookups and discard unconfirmed requests, but keep recovery paths until dismissed.
     LifecycleStartEffect(model) {
-        onStopOrDispose { model.dismiss() }
+        onStopOrDispose { if (model.state !is CloneBatch.Report) model.dismiss() }
     }
     val state = model.state ?: return
     when (state) {
@@ -202,7 +204,12 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
         title = { Text(stringResource(R.string.clone_to_profile)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                val announcement = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                if (state is CloneBatch.Report) {
+                    SelectionContainer { Text(message, announcement) }
+                } else {
+                    Text(message, announcement)
+                }
                 if (state is CloneState.Running || state is CloneState.Checking) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -248,8 +255,8 @@ private fun skippedMessage(skipped: Map<String, CloneBatch.Skip>): String = buil
 @Composable
 private fun reportMessage(report: CloneBatch.Report): String = buildList {
     add("${report.route.from} → ${report.route.to}")
-    if (report.completed.isNotEmpty()) {
-        add(stringResource(R.string.clone_completed, report.completed.joinToString(", ")))
+    for ((pkg, outcome) in report.outcomes) {
+        add(outcomeMessage(pkg, outcome))
     }
     val reason = when (report.problem) {
         CloneBatch.Problem.ROUTE -> stringResource(R.string.clone_route_changed)
@@ -258,7 +265,6 @@ private fun reportMessage(report: CloneBatch.Report): String = buildList {
         CloneBatch.Problem.STORAGE -> blockerMessage(checkNotNull(report.storage))
         CloneBatch.Problem.NOT_CONFIRMED -> stringResource(R.string.clone_not_confirmed)
         CloneBatch.Problem.PREFLIGHT -> stringResource(R.string.clone_preflight_failed)
-        CloneBatch.Problem.TRANSFER -> stringResource(R.string.clone_error)
         null -> null
     }
     if (reason != null) {
@@ -270,6 +276,33 @@ private fun reportMessage(report: CloneBatch.Report): String = buildList {
     }
     if (report.skipped.isNotEmpty()) add(skippedMessage(report.skipped))
 }.joinToString("\n\n")
+
+@Composable
+private fun outcomeMessage(pkg: String, outcome: Outcome): String = buildList {
+    when (outcome) {
+        is Outcome.Committed -> {
+            val label = if (outcome.cleanup.isEmpty()) R.string.clone_committed else R.string.clone_cleanup_warning
+            add(stringResource(label, pkg))
+            if (outcome.backups.isNotEmpty()) {
+                add(stringResource(R.string.clone_previous_data_kept))
+                addAll(outcome.backups)
+            }
+            if (outcome.cleanup.isNotEmpty()) {
+                add(stringResource(R.string.clone_cleanup_paths))
+                addAll(outcome.cleanup)
+            }
+        }
+        is Outcome.Failed -> {
+            val detail = outcome.detail ?: stringResource(R.string.clone_error)
+            add(stringResource(R.string.clone_failed_app, pkg, detail))
+        }
+        is Outcome.RecoveryRequired -> {
+            add(stringResource(R.string.clone_recovery_required, pkg))
+            addAll(outcome.paths)
+            outcome.detail?.let { add(it) }
+        }
+    }
+}.joinToString("\n")
 
 @Composable
 private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
@@ -354,6 +387,11 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                         stringResource(R.string.clone_confirm_warning),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(top = 12.dp),
+                    )
+                    Text(
+                        stringResource(R.string.clone_retention_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             }
