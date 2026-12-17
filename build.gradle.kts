@@ -69,6 +69,12 @@ android {
 
     buildTypes {
         named("release") {
+            // The fork's signed CI builds coexist with upstream and local debug builds.
+            providers.gradleProperty("forkBuild").orNull?.let { build ->
+                applicationIdSuffix = ".jefferderp"
+                versionNameSuffix = "-fork.$build"
+                defaultConfig.versionCode = build.toInt()
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

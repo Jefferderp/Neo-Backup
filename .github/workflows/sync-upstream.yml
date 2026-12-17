@@ -1,4 +1,4 @@
-name: Sync upstream
+name: Sync upstream and publish APK
 
 on:
   schedule:
@@ -6,13 +6,19 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: sync-upstream-main
 
 jobs:
   sync:
     if: github.repository == 'Jefferderp/Neo-Backup' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      build: ${{ steps.release.outputs.build }}
+      tag: ${{ steps.release.outputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,4 +42,114 @@ jobs:
             echo '::error::Upstream merge failed. Check the log for conflicts and resolve manually. Nothing was pushed.'
             exit 1
           fi
+          if ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows; then
+            echo '::error::Review workflow changes manually before syncing.'
+            exit 1
+          fi
           git push origin HEAD:refs/heads/main
+
+      # A push with GITHUB_TOKEN won't start another push workflow. Check the
+      # actual post-merge HEAD, including on retries after a failed build.
+      - name: Identify unpublished revision
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          build=$(git rev-list --count HEAD)
+          tag="fork-$build-${sha:0:12}"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          case "$status" in
+            200) echo "Already published $tag"; exit 0 ;;
+            404) ;;
+            *) echo "::error::Release lookup returned $status"; exit 1 ;;
+          esac
+          printf 'sha=%s\nbuild=%s\ntag=%s\n' "$sha" "$build" "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - name: Test and build unsigned release
+        shell: bash
+        env:
+          BUILD: ${{ needs.sync.outputs.build }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          python3 src/test/clone_profile.py
+          sdkmanager 'platforms;android-37.1' 'build-tools;37.0.0'
+          ./gradlew --no-daemon --max-workers=2 -PforkBuild="$BUILD" testDebugUnitTest assembleRelease
+          cp build/outputs/apk/release/*.apk unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # No source checkout or Gradle execution on the runner holding signing secrets.
+  publish:
+    needs: [sync, build]
+    environment: apk-release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SHA: ${{ needs.sync.outputs.sha }}
+      BUILD: ${{ needs.sync.outputs.build }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      CERT: 19f0b245cc1c4ddd8c02dfc32587577de9e257b63b80d4b1681b9197a7843e82
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+      - name: Check fork package and version
+        shell: bash
+        run: |
+          sdkmanager 'build-tools;37.0.0'
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/aapt2" dump badging unsigned.apk > manifest.txt
+          grep -F "package: name='com.machiav3lli.backup.jefferderp' versionCode='$BUILD' " manifest.txt
+          if grep -q '^application-debuggable' manifest.txt; then exit 1; fi
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.FORK_KEYSTORE }}
+          PASSWORD: ${{ secrets.FORK_PASSWORD }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$key"
+          apksigner sign --ks "$key" --ks-key-alias fork --ks-pass env:PASSWORD \
+            --out NeoBackup.apk unsigned.apk
+          apksigner verify --print-certs NeoBackup.apk | grep -Fx "Signer #1 certificate SHA-256 digest: $CERT"
+          sha256sum NeoBackup.apk > NeoBackup.apk.sha256
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$SHA"
+          version=$(grep -m1 '^package: ' manifest.txt | cut -d "'" -f6)
+          gh release create "$TAG" NeoBackup.apk NeoBackup.apk.sha256 \
+            --target "$SHA" --latest --title "Neo Backup $version" \
+            --notes "Unofficial Jefferderp fork with cross-profile cloning. Requires root. Unlock both profiles before cloning; destination data is replaced.
+
+          [Source]($GITHUB_SERVER_URL/$GH_REPO/tree/$SHA) · [Build]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+
+          Signing certificate SHA-256: \`$CERT\`"
