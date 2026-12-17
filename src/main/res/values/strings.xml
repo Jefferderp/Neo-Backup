@@ -431,11 +431,25 @@
     <string name="clone_confirm">Clone %1$s from %2$s to %3$s?\n\nNeo Backup will stop both copies, use the same APK and splits, and copy internal data, device-protected data, external data, OBB files and media. You may need to sign in again.</string>
     <string name="clone_install_notice">The app is not installed in the destination. Neo Backup will install it and replace any leftover app data there.</string>
     <string name="clone_replace_notice">The app is already installed in the destination. Its current data will be replaced, not merged. Back it up first.</string>
-    <string name="clone_install_button">Install and clone</string>
-    <string name="clone_replace_button">Replace data</string>
     <string name="clone_progress">Cloning %1$s from %2$s to %3$s…</string>
     <string name="clone_success">Cloned %1$s from %2$s to %3$s.</string>
     <string name="clone_error">Cloning failed.</string>
+    <string name="clone_confirm_warning">Both copies will be stopped. Internal data, device-protected data, external data, OBB files and media are replaced at the destination, not merged. You may need to sign in again.</string>
+    <string name="clone_install_short">install</string>
+    <string name="clone_replace_short">replace data</string>
+    <string name="clone_batch_title">Clone %1$d apps to profile</string>
+    <string name="clone_batch_confirm">Clone these apps from %1$s to %2$s?</string>
+    <string name="clone_batch_space">Estimated free space needed at the destination: %1$s.</string>
+    <string name="clone_batch_overwrite_warning">Already installed in %2$s, data will be overwritten: %1$s</string>
+    <string name="clone_batch_unavailable">Not installed in the source profile, skipped: %1$s</string>
+    <string name="clone_batch_overwrite_question">Are you sure you want to replace this data?</string>
+    <string name="clone_batch_overwrite_yes">Yes, replace data</string>
+    <plurals name="clone_batch_go">
+        <item quantity="one">Clone %1$d app</item>
+        <item quantity="other">Clone %1$d apps</item>
+    </plurals>
+    <string name="clone_batch_progress">Cloning %1$d apps from %2$s to %3$s…</string>
+    <string name="clone_batch_success">Cloned %1$d apps from %2$s to %3$s.</string>
     <string name="backup_revisions_limit">Backups limit: %d</string>
     <string name="clear_text">Clear text</string>
     <string name="filters_installed">Installation</string>

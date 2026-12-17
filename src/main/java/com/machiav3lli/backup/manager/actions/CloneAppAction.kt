@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 /** Clone live data on this device; never change the profile used by regular backups/restores. */
 object CloneAppAction {
     private val cloneLock = Mutex()
-    private val userInfo = Regex("""UserInfo\{(\d+):(.*):[0-9a-fA-F]+}""")
+    private val userInfo = Regex("""UserInfo\{(\d+):(.*):[0-9a-fA-F]+\}""")
     private val verboseUser = Regex("""^\s*\d+: id=(\d+), name=(.*), type=([^,]+), flags=""")
     private val packageUid = Regex("""package:([a-zA-Z0-9_][a-zA-Z0-9_.]*)\s+uid:(\d+)""")
     private const val UID_RANGE = 100000
@@ -74,19 +74,90 @@ object CloneAppAction {
         INSTALL("--install"), REPLACE("--replace")
     }
 
-    internal fun parsePreview(lines: List<String>) = when (lines.singleOrNull()) {
-        "install" -> Operation.INSTALL
-        "replace" -> Operation.REPLACE
-        else -> null
+    /**
+     * What a clone would do at the destination, as reported by the transfer script.
+     * [bytesToCopy] is the live size of the five data trees in the source; [apkState]
+     * tells whether the destination already has the app (`apk`) or not (`none`), and
+     * [apkBytes] is the size of the source's base APK plus splits.
+     */
+    data class Preview(
+        val operation: Operation,
+        val apkState: String,
+        val bytesToCopy: Long,
+        val apkBytes: Long,
+    ) {
+        val overwrites: Boolean get() = operation == Operation.REPLACE
     }
 
-    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Operation {
-        val lines = invokeScript(pkg, route, appId, "--preview")
-        return checkNotNull(parsePreview(lines)) { "Cannot verify destination package" }
+    internal fun parsePreview(lines: List<String>): Preview? {
+        val fields = lines.singleOrNull()?.trim()?.split(Regex("""\s+""")) ?: return null
+        if (fields.size != 4) return null
+        val operation = when (fields[0]) {
+            "install" -> Operation.INSTALL
+            "replace" -> Operation.REPLACE
+            else -> return null
+        }
+        if (fields[1] !in setOf("apk", "none")) return null
+        val data = fields[2].toLongOrNull()?.takeIf { it >= 0 } ?: return null
+        val apk = fields[3].toLongOrNull()?.takeIf { it >= 0 } ?: return null
+        return Preview(operation, fields[1], data, apk)
     }
+
+    /**
+     * Free space the destination needs. Staging keeps a copy next to the destination
+     * while the old data still exists, so each source byte is charged twice. The APK
+     * is added only when the destination does not have the app yet.
+     */
+    data class StorageNeed(
+        val bytesToCopy: Long,
+        val apkState: String,
+        val required: Long,
+    ) {
+        val requiredForApk: Long get() = if (apkState == "none") required - bytesToCopy * 2 else 0L
+        val requiredForData: Long get() = bytesToCopy * 2
+
+        fun insufficient(free: Long) = free < required
+
+        companion object {
+            fun of(bytesToCopy: Long, apkState: String, apkBytes: Long): StorageNeed? {
+                if (bytesToCopy < 0 || apkBytes < 0 || apkState !in setOf("apk", "none")) return null
+                val apk = if (apkState == "none") apkBytes else 0L
+                return StorageNeed(bytesToCopy, apkState, bytesToCopy * 2 + apk)
+            }
+
+            fun sum(needs: List<StorageNeed>): StorageNeed {
+                require(needs.isNotEmpty()) { "No apps to plan" }
+                return StorageNeed(
+                    bytesToCopy = needs.sumOf { it.bytesToCopy },
+                    apkState = if (needs.any { it.apkState == "none" }) "none" else "apk",
+                    required = needs.sumOf { it.required },
+                )
+            }
+        }
+    }
+
+    /** One app lined up for cloning. */
+    data class Item(
+        val pkg: String,
+        val appId: Int,
+        val label: String,
+        val preview: Preview,
+    )
+
+    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Preview =
+        invokeScript(pkg, route, appId, "--preview")
+            .let { lines -> checkNotNull(parsePreview(lines)) { "Cannot verify destination package" } }
 
     suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation) {
         invokeScript(pkg, route, appId, confirmed.argument)
+    }
+
+    /** Free bytes on the data partition that holds every profile's app storage. */
+    suspend fun destinationFreeBytes(): Long? = withContext(Dispatchers.IO) {
+        val result = runAsRoot("df -Pk /data", throwFail = false)
+        if (!result.isSuccess) return@withContext null
+        result.out.getOrNull(1)?.trim()?.split(Regex("""\s+"""))?.getOrNull(3)
+            ?.toLongOrNull()?.times(1024)
     }
 
     private suspend fun invokeScript(

@@ -636,6 +636,7 @@ fun MainPackageContextMenu(
     onUpdateBlocklist: (Set<String>) -> Unit,
     onUpdateSchedule: (Schedule) -> Unit,
     onClone: (Package) -> Unit,
+    onCloneBatch: (List<Package>) -> Unit,
     openSheet: (Package) -> Unit = {},
 ) {
     val activity = LocalActivity.current as NeoActivity
@@ -713,17 +714,22 @@ fun MainPackageContextMenu(
             HorizontalDivider() //------------------------------------------------------------------
         }
 
-        // The selection FAB has no packageItem. Never infer a single target from a filtered batch.
-        val single = selection.singleOrNull()?.let { name ->
-            productsList.firstOrNull { it.packageName == name }
-        }
+        // A long-press on a selected item targets that item; the selection FAB targets the selection.
+        // Never infer a single target from a filtered batch.
+        val single = packageItem?.takeIf { CloneAppAction.canClone(it) }
+            ?: selection.singleOrNull()?.let { name ->
+                productsList.firstOrNull { it.packageName == name }
+            }
+        val clonable = productsList.filter { selection.contains(it.packageName) && CloneAppAction.canClone(it) }
         DropdownMenuItem(
             text = { Text(stringResource(R.string.clone_to_profile)) },
-            enabled = single != null && CloneAppAction.canClone(single),
+            enabled = single != null || clonable.isNotEmpty(),
             onClick = {
-                if (single != null) {
-                    expanded.value = false
-                    onClone(single)
+                expanded.value = false
+                when {
+                    single != null -> onClone(single)
+                    // Several selected apps go through one batch review.
+                    else -> onCloneBatch(clonable)
                 }
             }
         )

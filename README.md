@@ -2,10 +2,11 @@
 
 Open **Settings → Personal → Clone profiles**. The default is **Owner (0) → user 10**. Check the profile names and IDs in the dropdowns: Private Space may have a different ID. Use **Swap profiles** to reverse the direction, then **Save**. Each Neo Backup installation remembers its own choices. Neither endpoint depends on which profile is running Neo Backup.
 
-On the first tab, select one app and use **Clone to profile** in its context menu or full-page view. If the source is another profile, **Clone apps from profile …** on the first tab also lets you search by package name, including apps not installed locally. The source list stays separate from regular backups and restores. Check both profiles in the confirmation before proceeding.
+On the first tab, select one app and use **Clone to profile** in its context menu or full-page view. Select several apps and open the **selection menu** (the numbered button) to clone them as a batch. If the source is another profile, **Clone apps from profile …** on the first tab also lets you search by package name, including apps not installed locally. The source list stays separate from regular backups and restores. Check both profiles in the confirmation before proceeding.
 
-- Requires root and two running, unlocked profiles on the same device. Back up the destination first. The read-only check shows **Install and clone** if the destination lacks the app, or **Replace data** if it is already installed. If the installation status changes before confirmation, start again. Both copies are force-stopped during transfer and **the destination's app data is replaced**, not merged.
-- Only one clone can run at a time across profiles. If the clone lock is busy, wait for the other transfer to finish and retry. The root shell needs Toybox `flock`.
+- Requires root and two running, unlocked profiles on the same device. The read-only check shows **Install and clone** if the destination lacks the app, or **Replace data** if it is already installed. If any selected app already exists in the destination, Neo Backup asks **"Are you sure you want to replace this data?"** before anything runs. If the installation status changes before confirmation, start again. Both copies are force-stopped during transfer, and the clone waits until the destination app has no running process. **The destination's app data is replaced**, not merged.
+- **Storage check:** before cloning, Neo Backup measures each app's live data and APK and requires twice the data (the staged copy plus the final copy) plus the APK for apps not yet installed at the destination. A batch is refused as a whole if the sum does not fit; no app is partially cloned. The same check also runs inside the transfer script.
+- Only one clone can run at a time across profiles. Batch clones run one app after another. If the clone lock is busy, wait for the other transfer to finish and retry. The root shell needs Toybox `flock`.
 - Android shares the installed base APK and splits between profiles. Neo Backup uses `pm install-existing` when needed, verifies the APK paths, then stages internal and device-protected data, external data, OBB files and media. This uses live data, including caches, not a saved backup or the backup filters.
 - Requires standard `/data/user`, `/data/user_de` and `/data/media` storage and free space for a staged copy. Don't launch either copy or stop a profile during transfer. Staging protects against ordinary copy failures, not a power loss. A newly installed app may remain installed after a failure.
 - Android Keystore keys, runtime permission grants, system accounts and profile policy are outside these six components. Apps with device- or profile-bound data may need sign-in or setup again.
@@ -13,7 +14,6 @@ On the first tab, select one app and use **Clone to profile** in its context men
 For a smoke test, use a disposable app with different data in each profile. Check that the target opens with the source state and no stale target files, that the source is unchanged, and that a locked target is rejected. Run `python3 src/test/clone_profile.py` for host-side transfer tests and `./gradlew testDebugUnitTest` for JVM tests.
 
 ---
-
 <h1 align="center">
   <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Neo Backup's icon" width="128" height="128"/>
   <br>

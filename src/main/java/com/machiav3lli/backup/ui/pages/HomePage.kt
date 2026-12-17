@@ -335,6 +335,7 @@ fun HomePage(
                                 onUpdateBlocklist = viewModel::updateBlocklist,
                                 onUpdateSchedule = viewModel::updateSchedule,
                                 onClone = clone::request,
+                                onCloneBatch = clone::requestBatch,
                                 openSheet = { item ->
                                     scope.launch {
                                         paneNavigator.navigateTo(

@@ -62,17 +62,76 @@ if [ "$operation" = replace ]; then
 else
     [ "$rc" -le 1 ] && [ -z "$installed" ] || unknown_target
 fi
+apk_state=apk
+[ "$operation" = install ] && apk_state=none
+# Live sizes, in KiB: the five data trees, and the base APK plus splits. Every
+# arithmetic step stays in KiB because mksh may use 32-bit integers; 2 TiB of
+# app data would otherwise overflow before the comparison.
+data_kib=0
+for path in \
+    "$base/user/$source_id/$pkg" \
+    "$base/user_de/$source_id/$pkg" \
+    "$base/media/$source_id/Android/data/$pkg" \
+    "$base/media/$source_id/Android/obb/$pkg" \
+    "$base/media/$source_id/Android/media/$pkg"; do
+    [ -d "$path" ] || continue
+    # Check du's own status: a pipeline would only report cut's. A partial walk
+    # (e.g. an unreadable subtree) must not be mistaken for a smaller app.
+    if ! size=$("$box" du -sk "$path"); then fail "Cannot measure: $path"; fi
+    size=${size%%[!0-9]*}
+    case "$size" in ''|*[!0-9]*) fail "Cannot measure: $path" ;; esac
+    data_kib=$((data_kib + size))
+done
+apk_kib=0
+for apk in $apks; do
+    size=$("$box" stat -c %s "${apk#package:}") || fail 'Cannot measure APK'
+    case "$size" in ''|*[!0-9]*) fail 'Cannot measure APK' ;; esac
+    apk_kib=$((apk_kib + (size + 1023) / 1024))
+done
+# mksh arithmetic is 32-bit on some builds: refuse rather than wrap past ~1 TiB.
+[ "$data_kib" -le 1073741824 ] && [ "$apk_kib" -le 1073741824 ] || fail 'App is too large to measure safely'
 if [ "$mode" = --preview ]; then
-    echo "$operation"
+    # Kotlin parses bytes; multiply through awk so the shell never sees a >32-bit value.
+    echo "$operation $apk_state $(awk -v k="$data_kib" 'BEGIN { printf "%.0f", k * 1024 }') $(awk -v k="$apk_kib" 'BEGIN { printf "%.0f", k * 1024 }')"
     exit 0
 fi
 [ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
+
+# A clone stages a copy beside the destination while its old data still exists, then
+# keeps the new copy: two KiB of free space per KiB of source data. The APK is only
+# charged when the destination does not have the app yet. Refuse before touching anything.
+need_kib=$((data_kib * 2))
+[ "$operation" = install ] && need_kib=$((need_kib + apk_kib))
+avail_kib=$("$box" df -Pk "$base/user" | awk 'NR == 2 { print $4 }')
+case "$avail_kib" in ''|*[!0-9]*) fail 'Cannot determine free space' ;; esac
+if [ "$avail_kib" -lt "$need_kib" ]; then
+    fail "Not enough free space: needs $need_kib KiB, has $avail_kib KiB"
+fi
+
 if [ "$operation" = install ]; then
     pm install-existing --user "$target_id" "$pkg"
     [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Target APKs do not match'
 fi
 am force-stop --user "$source_id" "$pkg"
 am force-stop --user "$target_id" "$pkg"
+
+# The destination must have no live process before data moves: a running app could
+# recreate files inside the trees being replaced. force-stop is asynchronous, so poll.
+proc_root=/proc
+# Uid:\t<real>\t<effective>\t<saved>\t<fs>; compare every field as a whole token.
+running() {
+    "$box" cat "$proc_root"/[0-9]*/status 2>/dev/null |
+        awk -v uid="$target_uid" '
+            FNR == 1 { file = FILENAME }
+            $1 == "Uid:" { for (i = 2; i <= NF; i++) if ($i == uid) found = 1 }
+            END { exit found ? 0 : 1 }'
+}
+tries=0
+while running; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 10 ] || fail "Destination app is still running (UID $target_uid). Close it and retry."
+    "$box" sleep 1
+done
 
 # Never rename the package manager's CE/DE roots: Android tracks their inodes.
 move_contents() {
