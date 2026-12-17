@@ -1153,6 +1153,7 @@ class NeoPrefs private constructor(val context: Context) : KoinComponent {
                 if (value is Unit) continue
                 put(setting.key, setting.toJsonErased(value))
             }
+            cloneProfiles.exportTo(this)
         }
         return mainSerializer.encodeToString(JsonElement.serializer(), obj)
     }
@@ -1160,6 +1161,7 @@ class NeoPrefs private constructor(val context: Context) : KoinComponent {
     suspend fun importFromJson(json: String) {
         val element = Json.decodeFromString(JsonElement.serializer(), json)
         val obj = element as? JsonObject ?: return
+        cloneProfiles.importFrom(obj)
         for ((key, jsonElement) in obj) {
             exportableSettings.find { it.key == key }?.let { setting ->
                 setting.fromJsonErased(jsonElement)?.let { value ->
