@@ -69,9 +69,8 @@ android {
 
     buildTypes {
         named("release") {
-            // The fork's signed CI builds coexist with upstream and local debug builds.
+            // Keep upstream's application ID and distinguish fork builds by version.
             providers.gradleProperty("forkBuild").orNull?.let { build ->
-                applicationIdSuffix = ".jefferderp"
                 versionNameSuffix = "-fork.$build"
                 defaultConfig.versionCode = build.toInt()
             }
