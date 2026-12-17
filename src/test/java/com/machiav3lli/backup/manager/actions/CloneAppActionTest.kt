@@ -5,73 +5,52 @@ import com.machiav3lli.backup.manager.actions.CloneAppAction.Operation
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class CloneAppActionTest {
     @Test
     fun `only an unambiguous preview can authorize the corresponding action`() {
-        assertEquals(Operation.INSTALL, CloneAppAction.parsePreview(listOf("install none 0 0"))?.operation)
-        assertEquals(Operation.REPLACE, CloneAppAction.parsePreview(listOf("replace apk 0 0"))?.operation)
+        assertEquals(Operation.INSTALL, CloneAppAction.parsePreview(listOf("install 0"))?.operation)
+        assertEquals(Operation.REPLACE, CloneAppAction.parsePreview(listOf("replace\t1073741823"))?.operation)
         assertNull(CloneAppAction.parsePreview(emptyList()))
-        assertNull(CloneAppAction.parsePreview(listOf("install none 0 0", "replace apk 0 0")))
-        assertNull(CloneAppAction.parsePreview(listOf("error")))
+        assertNull(CloneAppAction.parsePreview(listOf("install 0", "replace 1")))
+        for (bad in listOf("install none 0 0", "replace apk 0 0", "other 1", "install", "replace 1 2",
+            "replace -1", "install +1", "install 1073741824", "replace 99999999999999999999")) {
+            assertNull(CloneAppAction.parsePreview(listOf(bad)), bad)
+        }
     }
 
     @Test
-    fun `preview reports what will be overwritten and how much must be copied`() {
-        val install = CloneAppAction.parsePreview(listOf("install none 123 456"))
-        assertEquals(Operation.INSTALL, install?.operation)
-        assertEquals("none", install?.apkState)
-        assertEquals(123L, install?.bytesToCopy)
-        assertEquals(456L, install?.apkBytes)
-        assertFalse(install!!.overwrites)
+    fun `preview sizes are KiB and replacement is destructive even for residual data`() {
+        val install = checkNotNull(CloneAppAction.parsePreview(listOf("install 123")))
+        assertEquals(123L, install.copyKiB)
+        assertFalse(install.overwrites)
         assertEquals("--install", install.operation.argument)
-
-        val replace = CloneAppAction.parsePreview(listOf("replace apk 789 456"))
-        assertEquals(Operation.REPLACE, replace?.operation)
-        assertEquals("apk", replace?.apkState)
-        assertEquals(789L, replace?.bytesToCopy)
-        assertTrue(replace!!.overwrites)
-
-        assertNull(CloneAppAction.parsePreview(listOf("replace bogus 123 1")))
-        assertNull(CloneAppAction.parsePreview(listOf("replace apk -1 1")))
-        assertNull(CloneAppAction.parsePreview(listOf("replace apk 1 -1")))
-        assertNull(CloneAppAction.parsePreview(listOf("replace apk 1")))
-        assertNull(CloneAppAction.parsePreview(listOf("replace apk 1 2 3")))
-        assertNull(CloneAppAction.parsePreview(listOf("replace apk 1 99999999999999999999")))
+        val replace = checkNotNull(CloneAppAction.parsePreview(listOf("replace 0")))
+        assertTrue(replace.overwrites)
+        assertEquals("--replace", replace.operation.argument)
     }
 
     @Test
-    fun `data needs two copies and the apk is only charged when the destination lacks it`() {
-        // Staging holds a copy next to the destination while the old data still exists.
-        val replace = CloneAppAction.StorageNeed.of(10_000, "apk", apkBytes = 7_000)
-        assertEquals(20_000L, replace?.required)
-        assertEquals(0L, replace?.requiredForApk)
-        assertEquals(20_000L, replace?.requiredForData)
-
-        val install = CloneAppAction.StorageNeed.of(10_000, "none", apkBytes = 7_000)
-        assertEquals(27_000L, install?.required)
-        assertEquals(7_000L, install?.requiredForApk)
-        assertEquals(20_000L, install?.requiredForData)
-
-        assertNull(CloneAppAction.StorageNeed.of(-1, "apk", 0))
-        assertNull(CloneAppAction.StorageNeed.of(1, "apk", -1))
-        assertNull(CloneAppAction.StorageNeed.of(1, "bogus", 0))
-    }
-
-    @Test
-    fun `the batch total adds every app and keeps the worst-case apk`() {
-        val one = checkNotNull(CloneAppAction.StorageNeed.of(1_000, "none", apkBytes = 500))
-        val two = checkNotNull(CloneAppAction.StorageNeed.of(3_000, "apk", apkBytes = 9_999))
-        val total = CloneAppAction.StorageNeed.sum(listOf(one, two))
-        assertEquals(8_500L, total.required) // 2*(1000+3000) + 500: only the app missing its APK is charged
-        assertEquals(4_000L, total.bytesToCopy)
-        assertEquals("none", total.apkState)
-        assertTrue(total.insufficient(8_499))
-        assertFalse(total.insufficient(8_500))
-        assertThrows(IllegalArgumentException::class.java) { CloneAppAction.StorageNeed.sum(emptyList()) }
+    fun `only successful unambiguous KiB df for data supplies free bytes`() {
+        val header = "Filesystem 1024-blocks Used Available Capacity Mounted on"
+        val row = "/dev/block/dm-1   2000  1500  500  75%  /data"
+        fun parse(vararg lines: String) = CloneAppAction.parseFreeBytes(true, lines.toList())
+        assertEquals(500L * 1024, parse(header, row))
+        assertEquals(0L, parse(header, row.replace(" 500 ", " 0 ")))
+        assertNull(CloneAppAction.parseFreeBytes(false, listOf(header, row)))
+        assertNull(parse())
+        assertNull(parse(header))
+        assertNull(parse(header, row, row))
+        assertNull(parse(header.replace("1024", "512"), row))
+        for (bad in listOf("a b c 42", row.replace("/data", "/cache"), "$row extra",
+            row.replace("75%", "?"), row.replace("1500", "oops"), row.replace("2000", "10"))) {
+            assertNull(parse(header, bad), bad)
+        }
+        for (value in listOf("", "-1", "+1", "0.5", "abc", "9007199254740992", "999999999999999999999")) {
+            assertNull(parse(header, "/dev/test 9223372036854775807 0 $value 0% /data"), value)
+        }
     }
 
     private val users = listOf(

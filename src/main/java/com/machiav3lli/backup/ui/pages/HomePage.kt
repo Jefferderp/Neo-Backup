@@ -137,9 +137,7 @@ fun HomePage(
     }
 
     val onPackageClick: (Package) -> Unit = { item ->
-        if (mainState.filteredPackages.none {
-                it.packageName in mainState.selection
-            }) {
+        if (mainState.selection.isEmpty()) {
             scope.launch {
                 paneNavigator.navigateTo(
                     ListDetailPaneScaffoldRole.Detail,
@@ -334,7 +332,7 @@ fun HomePage(
                                 toggleSelection = viewModel::toggleSelection,
                                 onUpdateBlocklist = viewModel::updateBlocklist,
                                 onUpdateSchedule = viewModel::updateSchedule,
-                                onClone = clone::request,
+                                allPackages = mainState.packages,
                                 onCloneBatch = clone::requestBatch,
                                 openSheet = { item ->
                                     scope.launch {

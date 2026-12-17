@@ -1,14 +1,17 @@
 package com.machiav3lli.backup.ui.dialogs
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -19,10 +22,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -36,33 +41,45 @@ import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Item
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Preview
+import com.machiav3lli.backup.ui.dialogs.CloneBatch.Candidate
 import com.machiav3lli.backup.ui.pages.pref_cloneProfiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+internal fun Package.cloneCandidate() = Candidate(
+    packageName, if (packageLabel == packageName) packageName else "$packageLabel ($packageName)",
+    CloneAppAction.canClone(this),
+)
+
 internal sealed interface CloneState {
     data object Checking : CloneState
     data object InvalidProfiles : CloneState
-    class Browse(val route: CloneProfiles.Resolved, val apps: Map<String, Int>) : CloneState
+    data class Browse(
+        val route: CloneProfiles.Resolved,
+        val apps: Map<String, Int>,
+        val selected: Set<String> = emptySet(),
+    ) : CloneState {
+        fun matches(query: String) = apps.keys.filter { it.contains(query.trim(), ignoreCase = true) }.sorted()
+        fun toggle(pkg: String) = when (pkg) {
+            !in apps -> this
+            in selected -> copy(selected = selected - pkg)
+            else -> copy(selected = selected + pkg)
+        }
+        fun candidates() = selected.map { Candidate(it) }
+    }
 
-    /**
-     * Previews are in. The user must still confirm the batch; [overwrites] lists the
-     * apps whose destination data would be replaced and need an explicit "yes".
-     */
     data class Review(
         val route: CloneProfiles.Resolved,
         val items: List<Item>,
-        val overwrites: List<String>,
+        val skipped: Map<String, CloneBatch.Skip>,
+        val free: Long?,
         val overwriteAccepted: Boolean = false,
-        /** Whole-batch blocker (e.g. insufficient storage). Nothing runs while set. */
-        val blocked: String? = null,
-        /** Selected apps that are not installed in the source profile; never silently dropped. */
-        val unavailable: List<String> = emptyList(),
-    ) : CloneState
+    ) : CloneState {
+        val plan = CloneBatchPlanner.plan(items.associate { it.pkg to it.preview }, free)
+    }
 
     class Running(val request: Review) : CloneState
-    class Success(val request: Review) : CloneState
     class Failure(val message: String?) : CloneState
 }
 
@@ -73,76 +90,38 @@ internal class CloneViewModel : ViewModel() {
     private var lookup: Job? = null
 
     fun request(app: Package) {
-        if (CloneAppAction.canClone(app)) load(listOf(app))
+        if (CloneAppAction.canClone(app)) requestBatch(listOf(app.cloneCandidate()))
     }
 
-    /** Batch entry point from the selection FAB. */
-    fun requestBatch(apps: List<Package>) {
-        val eligible = apps.filter { CloneAppAction.canClone(it) }
-        if (eligible.isNotEmpty()) load(eligible)
-    }
-
-    fun browse() = load(null)
-
-    private fun load(apps: List<Package>?) = checkRequest {
+    fun requestBatch(apps: List<Candidate>) = checkRequest {
         val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
             ?: return@checkRequest CloneState.InvalidProfiles
-        if (apps == null) {
-            CloneState.Browse(route, CloneAppAction.sourceApps(route.ids.source))
-        } else {
-            // One inventory read for the whole batch rather than one per app.
-            val inventory = CloneAppAction.sourceApps(route.ids.source)
-            val items = mutableListOf<Item>()
-            val unavailable = mutableListOf<String>()
-            for (app in apps) {
-                val appId = inventory[app.packageName]
-                if (appId == null) {
-                    unavailable += app.packageName
-                    continue
-                }
-                val label = if (app.packageLabel == app.packageName) app.packageName
-                else "${app.packageLabel} (${app.packageName})"
-                items += Item(app.packageName, appId, label, CloneAppAction.preview(app.packageName, route, appId))
-            }
-            if (items.isEmpty()) {
-                CloneState.Failure(
-                    "None of the selected apps are installed in ${route.from}: " +
-                        unavailable.joinToString(", ")
-                )
-            } else {
-                review(items, route, unavailable)
-            }
-        }
+        review(route, apps, CloneAppAction.sourceApps(route.ids.source))
     }
 
-    /** Single-app flow from the remote-profile browser. */
-    fun select(pkg: String) {
+    fun browse() = checkRequest {
+        val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
+            ?: return@checkRequest CloneState.InvalidProfiles
+        CloneState.Browse(route, CloneAppAction.sourceApps(route.ids.source))
+    }
+
+    fun toggle(pkg: String) {
         val browser = state as? CloneState.Browse ?: return
-        val appId = browser.apps[pkg] ?: return
-        state = null
-        checkRequest {
-            val preview = CloneAppAction.preview(pkg, browser.route, appId)
-            review(listOf(Item(pkg, appId, pkg, preview)), browser.route)
-        }
+        state = browser.toggle(pkg)
     }
 
-    private suspend fun review(
-        items: List<Item>,
-        route: CloneProfiles.Resolved,
-        unavailable: List<String> = emptyList(),
-    ): CloneState {
-        val plan = CloneBatchPlanner.plan(
-            previews = items.associate { it.pkg to it.preview },
-            free = CloneAppAction.destinationFreeBytes(),
-        )
-        return CloneState.Review(
-            route = route,
-            items = items,
-            overwrites = plan.questions.singleOrNull()?.packages ?: emptyList(),
-            blocked = plan.blocked,
-            unavailable = unavailable,
-        )
+    fun reviewSelected() {
+        val browser = state as? CloneState.Browse ?: return
+        if (browser.selected.isEmpty()) return
+        state = null
+        checkRequest { review(browser.route, browser.candidates(), browser.apps) }
     }
+
+    private suspend fun review(route: CloneProfiles.Resolved, apps: List<Candidate>, inventory: Map<String, Int>) =
+        CloneBatch.prepare(route, apps, inventory,
+            preview = { pkg, id -> CloneAppAction.preview(pkg, route, id) },
+            freeBytes = CloneAppAction::destinationFreeBytes,
+        )
 
     private fun checkRequest(check: suspend () -> CloneState) {
         if (state != null) return
@@ -160,38 +139,25 @@ internal class CloneViewModel : ViewModel() {
 
     fun acceptOverwrites() {
         val review = state as? CloneState.Review ?: return
-        if (review.blocked == null && review.overwrites.isNotEmpty()) {
+        if (review.plan.blocked == null && review.plan.overwrites.isNotEmpty()) {
             state = review.copy(overwriteAccepted = true)
         }
     }
 
     fun confirm() {
         val request = state as? CloneState.Review ?: return
-        if (request.blocked != null) return
-        if (request.overwrites.isNotEmpty() && !request.overwriteAccepted) return
+        if (!request.plan.canRun(request.overwriteAccepted)) return
         state = CloneState.Running(request)
         viewModelScope.launch {
-            state = try {
-                // Never silently substitute either endpoint after confirmation.
-                if (pref_cloneProfiles.readForClone() != request.route.ids) {
-                    CloneState.InvalidProfiles
-                } else {
-                    runBatch(request)
-                    CloneState.Success(request)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                CloneState.Failure(e.message)
-            }
-        }
-    }
-
-    private suspend fun runBatch(request: CloneState.Review) {
-        // One after another: the device-wide lock only serializes the script, and a
-        // partial failure must leave the remaining apps untouched, not half-cloned.
-        for (item in request.items) {
-            CloneAppAction.run(item.pkg, request.route, item.appId, item.preview.operation)
+            val route = request.route
+            state = CloneBatch.execute(
+                request,
+                currentRoute = { pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles()) },
+                sourceApps = { CloneAppAction.sourceApps(route.ids.source) },
+                preview = { CloneAppAction.preview(it.pkg, route, it.appId) },
+                freeBytes = CloneAppAction::destinationFreeBytes,
+                transfer = { CloneAppAction.run(it.pkg, route, it.appId, it.preview.operation) },
+            )
         }
     }
 
@@ -212,7 +178,7 @@ internal fun CloneDialog(model: CloneViewModel) {
     val state = model.state ?: return
     when (state) {
         is CloneState.Review -> ReviewDialog(state, model)
-        is CloneState.Browse -> SourceAppPicker(state, model::select, model::dismiss)
+        is CloneState.Browse -> SourceAppPicker(state, model)
         else -> SimpleDialog(state, model)
     }
 }
@@ -227,7 +193,7 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
             stringResource(R.string.prefs_clone_profiles),
         )
         is CloneState.Running -> progressMessage(state.request)
-        is CloneState.Success -> successMessage(state.request)
+        is CloneBatch.Report -> reportMessage(state)
         is CloneState.Failure -> stringResource(R.string.clone_error) + (state.message?.let { "\n$it" } ?: "")
         else -> ""
     }
@@ -266,14 +232,44 @@ private fun progressMessage(request: CloneState.Review): String {
 }
 
 @Composable
-private fun successMessage(request: CloneState.Review): String {
-    val single = request.items.singleOrNull()
-    return if (single != null) {
-        stringResource(R.string.clone_success, single.label, request.route.from, request.route.to)
-    } else {
-        stringResource(R.string.clone_batch_success, request.items.size, request.route.from, request.route.to)
+private fun skippedMessage(skipped: Map<String, CloneBatch.Skip>): String = buildList {
+    for (reason in CloneBatch.Skip.entries) {
+        val names = skipped.filterValues { it == reason }.keys
+        if (names.isNotEmpty()) {
+            val id = when (reason) {
+                CloneBatch.Skip.UNAVAILABLE -> R.string.clone_batch_unavailable
+                CloneBatch.Skip.INELIGIBLE -> R.string.clone_batch_ineligible
+            }
+            add(stringResource(id, names.joinToString(", ")))
+        }
     }
-}
+}.joinToString("\n")
+
+@Composable
+private fun reportMessage(report: CloneBatch.Report): String = buildList {
+    add("${report.route.from} → ${report.route.to}")
+    if (report.completed.isNotEmpty()) {
+        add(stringResource(R.string.clone_completed, report.completed.joinToString(", ")))
+    }
+    val reason = when (report.problem) {
+        CloneBatch.Problem.ROUTE -> stringResource(R.string.clone_route_changed)
+        CloneBatch.Problem.IDENTITY -> stringResource(R.string.clone_identity_changed)
+        CloneBatch.Problem.OPERATION -> stringResource(R.string.clone_operation_changed)
+        CloneBatch.Problem.STORAGE -> blockerMessage(checkNotNull(report.storage))
+        CloneBatch.Problem.NOT_CONFIRMED -> stringResource(R.string.clone_not_confirmed)
+        CloneBatch.Problem.PREFLIGHT -> stringResource(R.string.clone_preflight_failed)
+        CloneBatch.Problem.TRANSFER -> stringResource(R.string.clone_error)
+        null -> null
+    }
+    if (reason != null) {
+        add(if (report.failed == null) reason else stringResource(R.string.clone_failed_app, report.failed, reason))
+        report.detail?.takeIf { it.isNotBlank() }?.let { add(it) }
+    }
+    if (report.unattempted.isNotEmpty()) {
+        add(stringResource(R.string.clone_unattempted, report.unattempted.joinToString(", ")))
+    }
+    if (report.skipped.isNotEmpty()) add(skippedMessage(report.skipped))
+}.joinToString("\n\n")
 
 @Composable
 private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
@@ -293,14 +289,14 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(intro, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
 
+                state.plan.required?.let { need ->
+                    Text(
+                        stringResource(R.string.clone_batch_space, CloneBatchPlanner.formatBytes(need)),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
                 if (state.items.size > 1) {
-                    spaceNeeded(state)?.let { need ->
-                        Text(
-                            stringResource(R.string.clone_batch_space, CloneBatchPlanner.formatBytes(need)),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
                     state.items.forEach { item ->
                         Text(
                             "• ${item.label} — ${operationLabel(item.preview)}",
@@ -319,27 +315,27 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                     )
                 }
 
-                if (state.unavailable.isNotEmpty()) {
+                if (state.skipped.isNotEmpty()) {
                     Text(
-                        stringResource(R.string.clone_batch_unavailable, state.unavailable.joinToString(", ")),
+                        skippedMessage(state.skipped),
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 12.dp),
                     )
                 }
 
-                state.blocked?.let {
+                state.plan.blocked?.let {
                     Text(
-                        it,
+                        blockerMessage(state.plan),
                         color = MaterialTheme.colorScheme.error,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(top = 12.dp),
                     )
                 }
 
-                if (state.blocked == null) {
+                if (state.plan.blocked == null) {
                     // "Are you sure?" for anything that replaces destination data.
-                    if (state.overwrites.isNotEmpty()) {
-                        val names = state.items.filter { it.pkg in state.overwrites }.joinToString(", ") { it.label }
+                    if (state.plan.overwrites.isNotEmpty()) {
+                        val names = state.items.filter { it.pkg in state.plan.overwrites }.joinToString(", ") { it.label }
                         Text(
                             stringResource(R.string.clone_batch_overwrite_warning, names, state.route.to),
                             color = MaterialTheme.colorScheme.error,
@@ -364,11 +360,11 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
         },
         confirmButton = {
             when {
-                state.blocked != null -> TextButton(onClick = model::dismiss) {
+                state.plan.blocked != null -> TextButton(onClick = model::dismiss) {
                     Text(stringResource(R.string.dialogOK))
                 }
                 // Asking first, running second: the primary button only ever does one.
-                state.overwrites.isNotEmpty() && !state.overwriteAccepted -> TextButton(onClick = model::acceptOverwrites) {
+                state.plan.overwrites.isNotEmpty() && !state.overwriteAccepted -> TextButton(onClick = model::acceptOverwrites) {
                     Text(stringResource(R.string.clone_batch_overwrite_yes))
                 }
                 else -> TextButton(onClick = model::confirm) {
@@ -383,6 +379,17 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
 }
 
 @Composable
+private fun blockerMessage(plan: CloneBatchPlanner.Plan): String = when (checkNotNull(plan.blocked)) {
+    CloneBatchPlanner.Blocker.INVALID_SIZE -> stringResource(R.string.clone_size_invalid)
+    CloneBatchPlanner.Blocker.UNKNOWN_FREE -> stringResource(R.string.clone_free_unknown)
+    CloneBatchPlanner.Blocker.INSUFFICIENT -> stringResource(
+        R.string.clone_space_insufficient,
+        CloneBatchPlanner.formatBytes(checkNotNull(plan.required)),
+        CloneBatchPlanner.formatBytes(checkNotNull(plan.free)),
+    )
+}
+
+@Composable
 private fun operationLabel(preview: Preview): String = stringResource(
     when (preview.operation) {
         CloneAppAction.Operation.INSTALL -> R.string.clone_install_short
@@ -390,23 +397,13 @@ private fun operationLabel(preview: Preview): String = stringResource(
     }
 )
 
-private fun spaceNeeded(state: CloneState.Review): Long? = runCatching {
-    CloneAppAction.StorageNeed.sum(
-        state.items.mapNotNull {
-            CloneAppAction.StorageNeed.of(it.preview.bytesToCopy, it.preview.apkState, it.preview.apkBytes)
-        }
-    ).required
-}.getOrNull()
-
 @Composable
-private fun SourceAppPicker(state: CloneState.Browse, select: (String) -> Unit, dismiss: () -> Unit) {
+private fun SourceAppPicker(state: CloneState.Browse, model: CloneViewModel) {
     // Do not persist Private Space's inventory in the local database or saved UI state.
     var query by remember { mutableStateOf("") }
-    val matches = remember(state, query) {
-        state.apps.keys.filter { it.contains(query.trim(), ignoreCase = true) }.sorted()
-    }
+    val matches = remember(state.apps, query) { state.matches(query) }
     AlertDialog(
-        onDismissRequest = dismiss,
+        onDismissRequest = model::dismiss,
         title = { Text("${state.route.from} → ${state.route.to}") },
         text = {
             Column {
@@ -419,15 +416,26 @@ private fun SourceAppPicker(state: CloneState.Browse, select: (String) -> Unit, 
                 if (matches.isEmpty()) Text(stringResource(R.string.clone_no_apps))
                 LazyColumn(Modifier.heightIn(max = 360.dp)) {
                     items(matches, key = { it }) { pkg ->
-                        TextButton(onClick = { select(pkg) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(pkg, Modifier.fillMaxWidth())
+                        val checked = pkg in state.selected
+                        Row(
+                            Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) { model.toggle(pkg) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked, onCheckedChange = null)
+                            Text(pkg, Modifier.padding(12.dp))
                         }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = dismiss) { Text(stringResource(R.string.dialogCancel)) }
+            val count = state.selected.size
+            TextButton(onClick = model::reviewSelected, enabled = count > 0) {
+                Text(pluralStringResource(R.plurals.clone_review_selected, count, count))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = model::dismiss) { Text(stringResource(R.string.dialogCancel)) }
         },
     )
 }

@@ -74,66 +74,18 @@ object CloneAppAction {
         INSTALL("--install"), REPLACE("--replace")
     }
 
-    /**
-     * What a clone would do at the destination, as reported by the transfer script.
-     * [bytesToCopy] is the live size of the five data trees in the source; [apkState]
-     * tells whether the destination already has the app (`apk`) or not (`none`), and
-     * [apkBytes] is the size of the source's base APK plus splits.
-     */
-    data class Preview(
-        val operation: Operation,
-        val apkState: String,
-        val bytesToCopy: Long,
-        val apkBytes: Long,
-    ) {
+    internal const val MAX_COPY_KIB = 1_073_741_823L
+    private val previewLine = Regex("""(install|replace)[ \t]+([0-9]+)""")
+
+    data class Preview(val operation: Operation, val copyKiB: Long) {
         val overwrites: Boolean get() = operation == Operation.REPLACE
     }
 
     internal fun parsePreview(lines: List<String>): Preview? {
-        val fields = lines.singleOrNull()?.trim()?.split(Regex("""\s+""")) ?: return null
-        if (fields.size != 4) return null
-        val operation = when (fields[0]) {
-            "install" -> Operation.INSTALL
-            "replace" -> Operation.REPLACE
-            else -> return null
-        }
-        if (fields[1] !in setOf("apk", "none")) return null
-        val data = fields[2].toLongOrNull()?.takeIf { it >= 0 } ?: return null
-        val apk = fields[3].toLongOrNull()?.takeIf { it >= 0 } ?: return null
-        return Preview(operation, fields[1], data, apk)
-    }
-
-    /**
-     * Free space the destination needs. Staging keeps a copy next to the destination
-     * while the old data still exists, so each source byte is charged twice. The APK
-     * is added only when the destination does not have the app yet.
-     */
-    data class StorageNeed(
-        val bytesToCopy: Long,
-        val apkState: String,
-        val required: Long,
-    ) {
-        val requiredForApk: Long get() = if (apkState == "none") required - bytesToCopy * 2 else 0L
-        val requiredForData: Long get() = bytesToCopy * 2
-
-        fun insufficient(free: Long) = free < required
-
-        companion object {
-            fun of(bytesToCopy: Long, apkState: String, apkBytes: Long): StorageNeed? {
-                if (bytesToCopy < 0 || apkBytes < 0 || apkState !in setOf("apk", "none")) return null
-                val apk = if (apkState == "none") apkBytes else 0L
-                return StorageNeed(bytesToCopy, apkState, bytesToCopy * 2 + apk)
-            }
-
-            fun sum(needs: List<StorageNeed>): StorageNeed {
-                require(needs.isNotEmpty()) { "No apps to plan" }
-                return StorageNeed(
-                    bytesToCopy = needs.sumOf { it.bytesToCopy },
-                    apkState = if (needs.any { it.apkState == "none" }) "none" else "apk",
-                    required = needs.sumOf { it.required },
-                )
-            }
-        }
+        val line = lines.singleOrNull()?.trim(' ', '\t') ?: return null
+        val (mode, size) = previewLine.matchEntire(line)?.destructured ?: return null
+        val copyKiB = size.toLongOrNull()?.takeIf { it <= MAX_COPY_KIB } ?: return null
+        return Preview(if (mode == "install") Operation.INSTALL else Operation.REPLACE, copyKiB)
     }
 
     /** One app lined up for cloning. */
@@ -155,9 +107,22 @@ object CloneAppAction {
     /** Free bytes on the data partition that holds every profile's app storage. */
     suspend fun destinationFreeBytes(): Long? = withContext(Dispatchers.IO) {
         val result = runAsRoot("df -Pk /data", throwFail = false)
-        if (!result.isSuccess) return@withContext null
-        result.out.getOrNull(1)?.trim()?.split(Regex("""\s+"""))?.getOrNull(3)
-            ?.toLongOrNull()?.times(1024)
+        parseFreeBytes(result.isSuccess, result.out)
+    }
+
+    private val dfHeader = Regex(
+        """Filesystem\s+(?:1024-blocks|1K-blocks)\s+Used\s+Available\s+(?:Capacity|Use%)\s+Mounted(?: on)?"""
+    )
+    private val dfRow = Regex("""\S+\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)%\s+/data""")
+
+    internal fun parseFreeBytes(success: Boolean, lines: List<String>): Long? {
+        if (!success || lines.size != 2 || !dfHeader.matches(lines[0].trim())) return null
+        val (total, used, available, percent) = dfRow.matchEntire(lines[1].trim())?.destructured ?: return null
+        val blocks = total.toLongOrNull() ?: return null
+        val taken = used.toLongOrNull() ?: return null
+        val free = available.toLongOrNull() ?: return null
+        if (percent.toIntOrNull() !in 0..100 || free > blocks - taken || free > Long.MAX_VALUE / 1024) return null
+        return free * 1024
     }
 
     private suspend fun invokeScript(

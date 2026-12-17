@@ -37,107 +37,253 @@ case "$apks" in package:*) ;; *) fail 'Source package is not installed' ;; esac
 # Use the real backing storage, not the caller's emulated-storage view.
 for user in "$source_id" "$target_id"; do
     android=$base/media/$user/Android
+    if [ -L "$base/user/$user" ]; then
+        canonical=$("$box" readlink -f "$base/user/$user") || fail 'Cannot resolve profile storage'
+        if [ "$user" != 0 ] || [ "$canonical" != "$base/data" ]; then fail 'Unsafe profile storage'; fi
+    fi
     if [ ! -d "$android" ] || [ -L "$android" ]; then fail "Storage unavailable for profile $user"; fi
 done
 
 # pm path can return an empty result with status 0 or 1 for an absent app.
 # Cross-check with the exact package name; pm list filters are substring matches.
 unknown_target() { fail 'Cannot verify destination package'; }
-matches=$(pm list packages --user "$target_id" "$pkg" 2>&1) || unknown_target
-operation=install
-while IFS= read -r line; do
-    case "$line" in
-        "package:$pkg") operation=replace ;;
-        ''|package:*) ;;
-        *) unknown_target ;;
-    esac
-done <<EOF
+check_target() {
+    matches=$(pm list packages --user "$target_id" "$pkg" 2>&1) || unknown_target
+    operation=install
+    while IFS= read -r line; do
+        case "$line" in
+            "package:$pkg") operation=replace ;;
+            ''|package:*) ;;
+            *) unknown_target ;;
+        esac
+    done <<EOF
 $matches
 EOF
-rc=0
-installed=$(pm path --user "$target_id" "$pkg" 2>&1) || rc=$?
-if [ "$operation" = replace ]; then
-    [ "$rc" = 0 ] && [ -n "$installed" ] || unknown_target
-    [ "$installed" = "$apks" ] || fail 'Target APKs do not match'
-else
-    [ "$rc" -le 1 ] && [ -z "$installed" ] || unknown_target
-fi
-apk_state=apk
-[ "$operation" = install ] && apk_state=none
-# Live sizes, in KiB: the five data trees, and the base APK plus splits. Every
-# arithmetic step stays in KiB because mksh may use 32-bit integers; 2 TiB of
-# app data would otherwise overflow before the comparison.
-data_kib=0
-for path in \
-    "$base/user/$source_id/$pkg" \
-    "$base/user_de/$source_id/$pkg" \
-    "$base/media/$source_id/Android/data/$pkg" \
-    "$base/media/$source_id/Android/obb/$pkg" \
-    "$base/media/$source_id/Android/media/$pkg"; do
-    [ -d "$path" ] || continue
-    # Check du's own status: a pipeline would only report cut's. A partial walk
-    # (e.g. an unreadable subtree) must not be mistaken for a smaller app.
-    if ! size=$("$box" du -sk "$path"); then fail "Cannot measure: $path"; fi
-    size=${size%%[!0-9]*}
-    case "$size" in ''|*[!0-9]*) fail "Cannot measure: $path" ;; esac
-    data_kib=$((data_kib + size))
-done
-apk_kib=0
-for apk in $apks; do
-    size=$("$box" stat -c %s "${apk#package:}") || fail 'Cannot measure APK'
-    case "$size" in ''|*[!0-9]*) fail 'Cannot measure APK' ;; esac
-    apk_kib=$((apk_kib + (size + 1023) / 1024))
-done
-# mksh arithmetic is 32-bit on some builds: refuse rather than wrap past ~1 TiB.
-[ "$data_kib" -le 1073741824 ] && [ "$apk_kib" -le 1073741824 ] || fail 'App is too large to measure safely'
+    rc=0
+    installed=$(pm path --user "$target_id" "$pkg" 2>&1) || rc=$?
+    if [ "$operation" = replace ]; then
+        if [ "$rc" != 0 ] || [ -z "$installed" ]; then unknown_target; fi
+        [ "$installed" = "$apks" ] || fail 'Target APKs do not match'
+    else
+        if [ "$rc" -gt 1 ] || [ -n "$installed" ]; then unknown_target; fi
+    fi
+}
+check_target
+# A failed stat is not proof of absence. Check the first missing component
+# against a readable parent before skipping a tree or removing stale data.
+verify_absent() {
+    missing=$1
+    if [ ! -d "${1%/*}" ]; then missing=${1%/*}; fi
+    parent=${missing%/*}
+    if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then fail "Cannot access: $parent"; fi
+    entries=$("$box" ls -A1 "$parent") || fail "Cannot list: $parent"
+    nl='
+'
+    case "$nl$entries$nl" in
+        *"$nl${missing##*/}$nl"*) fail "Cannot stat: $missing" ;;
+    esac
+}
+
+# Some mksh builds use signed 32-bit arithmetic. Only parse short decimal
+# strings directly; use long division for large sizes. Bound each intermediate
+# BEFORE arithmetic, including the doubled requirement below.
+limit=1073741823
+too_large() { fail 'App is too large to measure safely'; }
+invalid_size() { fail "Cannot measure: $path"; }
+ceil_div() {
+    case "$1" in ''|*[!0-9]*|0?*) invalid_size ;; esac
+    if [ "${#1}" -le 9 ]; then
+        quotient=$(( ($1 + $2 - 1) / $2 ))
+        return
+    fi
+    digits=$1
+    quotient=0
+    remainder=0
+    while [ -n "$digits" ]; do
+        digit=${digits%"${digits#?}"}
+        digits=${digits#?}
+        remainder=$((remainder * 10 + digit))
+        [ "$quotient" -le 107374182 ] || too_large
+        quotient=$((quotient * 10 + remainder / $2))
+        remainder=$((remainder % $2))
+    done
+    if [ "$remainder" -gt 0 ]; then quotient=$((quotient + 1)); fi
+    [ "$quotient" -le "$limit" ] || too_large
+}
+
+# cp -a can materialize holes and duplicate hard links. Count every pathname
+# (including directories) at the larger of its logical and allocated sizes,
+# rounded up to a destination block. Only numbers, never filenames, are parsed.
+# Require a success marker so even a partial walk with output fails closed.
+sum_entries() {
+    total=0
+    seen=false
+    while read -r bytes blocks extra; do
+        if [ "$bytes" = complete ] && $seen; then
+            echo "$total"
+            return
+        fi
+        [ -z "$extra" ] || invalid_size
+        ceil_div "$bytes" 1024
+        size=$quotient
+        ceil_div "$blocks" 2
+        if [ "$quotient" -gt "$size" ]; then size=$quotient; fi
+        if [ "$size" -eq 0 ]; then size=1; fi
+        size=$(( (size + unit - 1) / unit * unit ))
+        [ "$size" -le $((limit - total)) ] || too_large
+        total=$((total + size))
+        seen=true
+    done
+    invalid_size
+}
+block=$("$box" stat -f -c %S "$base/user") || fail 'Cannot measure filesystem block size'
+case "$block" in 1024|2048|4096|8192|16384|32768|65536) unit=$((block / 1024)) ;;
+    *) fail 'Unsupported filesystem block size' ;;
+esac
+measure_data() {
+    data_kib=0
+    for kind in user user_de data obb media; do
+        case "$kind" in
+            user|user_de) path=$base/$kind/$source_id/$pkg ;;
+            *) path=$base/media/$source_id/Android/$kind/$pkg ;;
+        esac
+        if [ -L "$path" ]; then invalid_size; fi
+        if [ "$kind" != user ] && [ -L "${path%/*}" ]; then invalid_size; fi
+        if [ ! -d "$path" ]; then
+            case "$kind" in user|user_de) invalid_size ;; esac
+            verify_absent "$path"
+            continue
+        fi
+        tree=$({ "$box" find "$path" -exec "$box" stat -c '%s %b' '{}' + && echo complete; } | sum_entries) || exit 1
+        [ "$tree" -le $((limit - data_kib)) ] || too_large
+        data_kib=$((data_kib + tree))
+    done
+}
+measure_data
+# Both operations reuse the base APK and splits; install-existing doesn't copy code.
 if [ "$mode" = --preview ]; then
-    # Kotlin parses bytes; multiply through awk so the shell never sees a >32-bit value.
-    echo "$operation $apk_state $(awk -v k="$data_kib" 'BEGIN { printf "%.0f", k * 1024 }') $(awk -v k="$apk_kib" 'BEGIN { printf "%.0f", k * 1024 }')"
+    check_target
+    echo "$operation $data_kib"
     exit 0
 fi
 [ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
 
-# A clone stages a copy beside the destination while its old data still exists, then
-# keeps the new copy: two KiB of free space per KiB of source data. The APK is only
-# charged when the destination does not have the app yet. Refuse before touching anything.
-need_kib=$((data_kib * 2))
-[ "$operation" = install ] && need_kib=$((need_kib + apk_kib))
-avail_kib=$("$box" df -Pk "$base/user" | awk 'NR == 2 { print $4 }')
-case "$avail_kib" in ''|*[!0-9]*) fail 'Cannot determine free space' ;; esac
-if [ "$avail_kib" -lt "$need_kib" ]; then
-    fail "Not enough free space: needs $need_kib KiB, has $avail_kib KiB"
-fi
-
-if [ "$operation" = install ]; then
-    pm install-existing --user "$target_id" "$pkg"
-    [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Target APKs do not match'
-fi
-am force-stop --user "$source_id" "$pkg"
-am force-stop --user "$target_id" "$pkg"
-
-# The destination must have no live process before data moves: a running app could
-# recreate files inside the trees being replaced. force-stop is asynchronous, so poll.
-proc_root=/proc
-# Uid:\t<real>\t<effective>\t<saved>\t<fs>; compare every field as a whole token.
-running() {
-    "$box" cat "$proc_root"/[0-9]*/status 2>/dev/null |
-        awk -v uid="$target_uid" '
-            FNR == 1 { file = FILENAME }
-            $1 == "Uid:" { for (i = 2; i <= NF; i++) if ($i == uid) found = 1 }
-            END { exit found ? 0 : 1 }'
+unknown_space() { fail 'Cannot determine free space'; }
+check_space() {
+    space=$("$box" df -Pk "$base/user") || unknown_space
+    {
+        read -r header || unknown_space
+        read -r device capacity used avail_kib percent mount extra || unknown_space
+        if read -r _; then unknown_space; fi
+    } <<EOF
+$space
+EOF
+    case "$header" in Filesystem*Used*Available*Mounted*) ;; *) unknown_space ;; esac
+    case "$percent" in [0-9]%|[0-9][0-9]%|100%) ;; *) unknown_space ;; esac
+    if [ -z "$device" ] || [ "$mount" != /data ] || [ -n "$extra" ]; then unknown_space; fi
+    for count in "$capacity" "$used" "$avail_kib"; do
+        case "$count" in ''|*[!0-9]*|0?*) unknown_space ;; esac
+        [ "${#count}" -le 16 ] || unknown_space
+    done
+    need_kib=$((data_kib * 2))
+    # df may report more than INT_MAX KiB. Compare canonical decimal strings
+    # by length then lexicographically; never evaluate free space as an integer.
+    # shellcheck disable=SC2071,SC3012
+    if [ "${#avail_kib}" -lt "${#need_kib}" ] ||
+        { [ "${#avail_kib}" -eq "${#need_kib}" ] && [ "$avail_kib" \< "$need_kib" ]; }; then
+        fail "Not enough free space: needs $need_kib KiB, has $avail_kib KiB"
+    fi
 }
-tries=0
-while running; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 10 ] || fail "Destination app is still running (UID $target_uid). Close it and retry."
-    "$box" sleep 1
-done
+check_space
+# Sizing can take minutes. Do not trust the operation from before the walk.
+check_target
+[ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
+if [ "$operation" = install ]; then
+    pm install-existing --user "$target_id" "$pkg" || fail 'Cannot install destination app'
+    check_target
+    [ "$operation" = replace ] || unknown_target
+fi
+
+# Read each UID record directly. Missing/malformed records for live PIDs and
+# a failed enumeration are errors, never evidence that the app has stopped.
+proc_root=/proc
+scan_processes() {
+    pids=$("$box" ls -1 "$proc_root") || fail 'Cannot enumerate processes'
+    seen_init=false
+    running=
+    missing_pids=
+    for pid in $pids; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        record=false
+        while read -r key real effective saved fs extra; do
+            [ "$key" = Uid: ] || continue
+            [ -z "$extra" ] || fail 'Invalid process UID record'
+            for id in "$real" "$effective" "$saved" "$fs"; do
+                case "$id" in ''|*[!0-9]*) fail 'Invalid process UID record' ;; esac
+                if [ "$id" = "$target_uid" ]; then running=Destination; fi
+                if [ "$id" = "$source_uid" ]; then running=Source; fi
+            done
+            record=true
+            break
+        done 2>/dev/null < "$proc_root/$pid/status" || :
+        if ! $record; then
+            # A process (often ls itself) may have exited since enumeration.
+            missing_pids="$missing_pids $pid"
+            continue
+        fi
+        if [ "$pid" = 1 ]; then seen_init=true; fi
+    done
+    $seen_init || fail 'Cannot verify process list'
+    if [ -n "$missing_pids" ]; then
+        # stat failure alone cannot distinguish exit from denied access.
+        remaining=$("$box" ls -1 "$proc_root") || fail 'Cannot enumerate processes'
+        nl='
+'
+        case "$nl$remaining$nl" in *"${nl}1$nl"*) ;; *) fail 'Cannot verify process list' ;; esac
+        for pid in $missing_pids; do
+            case "$nl$remaining$nl" in *"$nl$pid$nl"*) fail "Cannot verify process $pid" ;; esac
+        done
+    fi
+}
+stop_and_verify() {
+    am force-stop --user "$target_id" "$pkg" || fail 'Cannot stop destination app'
+    tries=0
+    while :; do
+        scan_processes
+        if [ -z "$running" ]; then return 0; fi
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || fail "$running app is still running. Close it and retry."
+        "$box" sleep 1
+    done
+}
+am force-stop --user "$source_id" "$pkg" || fail 'Cannot stop source app'
+stop_and_verify
+# Include any source growth between preview and shutdown in admission.
+measure_data
+check_space
+scan_processes
+[ -z "$running" ] || fail "$running app restarted before staging"
+
+# A skipped mv -n can return success. Confirm the source name is gone too.
+move_new() {
+    "$box" mv -nT "$1" "$2" || return 1
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        echo 'Destination changed during publication. Review the clone again.' >&2
+        return 1
+    fi
+}
 
 # Never rename the package manager's CE/DE roots: Android tracks their inodes.
 move_contents() {
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then
-            "$box" mv "$entry" "$2/" || return 1
+            name=${entry##*/}
+            if [ "$1" = "$work/new" ]; then
+                # Journal names before publication. If a name collides, rollback
+                # must not sweep the other writer's file into our temporary tree.
+                : > "$work/partial/$name" || return 1
+            fi
+            move_new "$entry" "$2/$name" || return 1
         fi
     done
 }
@@ -147,20 +293,39 @@ work_dirs=
 created=
 swapping=
 committed=false
+# Directory renames preserve mtime. Compare descendants, not the staging
+# root whose immediate entries are moved individually. If a concurrent writer
+# added anything, or verification fails, retain the tree for manual recovery.
+inventory() {
+    "$box" find "$work/new" -mindepth 1 -exec "$box" stat -c '%d:%i:%s:%y' '{}' +
+}
+unchanged() {
+    inventory > "$work/after" && "$box" cmp -s "$work/before" "$work/after"
+}
 recover() {
     if [ -d "$work/removed" ]; then
-        "$box" mv "$work/removed" "$dst"
+        move_new "$work/removed" "$dst"
         return $?
     fi
     case " $created " in
         *" $work "*)
-            if [ -d "$dst" ]; then "$box" mv "$dst" "$work/partial"; fi
-            return $? ;;
+            if [ ! -d "$work/new" ] && [ -d "$dst" ]; then
+                move_new "$dst" "$work/new" || return 1
+                unchanged || return 1
+            fi
+            return 0 ;;
     esac
     case " $swapping " in
-        *" $work "*) move_contents "$dst" "$work/partial" || return 1 ;;
+        *" $work "*)
+            for marker in "$work/partial"/* "$work/partial"/.[!.]* "$work/partial"/..?*; do
+                [ -f "$marker" ] || continue
+                name=${marker##*/}
+                if [ -e "$work/new/$name" ] || [ -L "$work/new/$name" ]; then continue; fi
+                move_new "$dst/$name" "$work/new/$name" || return 1
+            done ;;
     esac
-    if [ -d "$work/old" ]; then move_contents "$work/old" "$dst"; fi
+    if [ -d "$work/old" ]; then move_contents "$work/old" "$dst" || return 1; fi
+    case " $swapping " in *" $work "*) unchanged || return 1 ;; esac
 }
 
 cleanup() {
@@ -187,21 +352,6 @@ map_id() {
     else
         echo "$1"
     fi
-}
-
-# A failed stat is not proof of absence. Check the first missing component
-# against a readable parent before skipping a tree or removing stale data.
-verify_absent() {
-    missing=$1
-    if [ ! -d "${1%/*}" ]; then missing=${1%/*}; fi
-    parent=${missing%/*}
-    if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then fail "Cannot access: $parent"; fi
-    entries=$("$box" ls -A1 "$parent") || fail "Cannot list: $parent"
-    nl='
-'
-    case "$nl$entries$nl" in
-        *"$nl${missing##*/}$nl"*) fail "Cannot stat: $missing" ;;
-    esac
 }
 
 # Package paths can stay the same across a data reset. Snapshot only fixed,
@@ -275,6 +425,7 @@ for kind in user user_de data obb media; do
         fi
         reference=$dst
         if [ ! -d "$reference" ]; then reference=${dst%/*}; fi
+        inventory > "$work/before" || fail "Cannot record staged files: $src"
         label=$(ls -Zd "$reference")
         label=${label%% *}
         case "$label" in
@@ -292,22 +443,38 @@ unlocked "$source_id"
 unlocked "$target_id"
 [ "$(pm path --user "$source_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
 [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
-am force-stop --user "$target_id" "$pkg"
+stop_and_verify
 for snapshot in $roots; do
     dir=${snapshot%%:*}
     current=$(directory_id "$dir")
     [ "$current" = "${snapshot#*:}" ] || fail "Directory changed during clone: $dir"
 done
+# install-existing succeeds even for a concurrent installation. An install
+# confirmation never permits discarding files (including retained app data).
+# Android may have created empty directories such as cache and code_cache.
+check_empty() {
+    existing=$("$box" find "$1" ! -type d -print -quit) || fail "Cannot check: $1"
+    [ -z "$existing" ] || fail 'Destination contains data. Review the clone again.'
+}
+if [ "$mode" = --install ]; then
+    for work in $work_dirs; do
+        dst=${work%/*}/$pkg
+        if [ -d "$dst" ]; then check_empty "$dst"; fi
+    done
+fi
 for work in $work_dirs; do
     dst=${work%/*}/$pkg
     [ ! -L "$dst" ] || fail "Unsafe destination: $dst"
     if [ ! -d "$work/new" ]; then
         "$box" mv "$dst" "$work/removed"
+        if [ "$mode" = --install ]; then check_empty "$work/removed"; fi
     elif [ ! -d "$dst" ]; then
         created="$work $created"
-        "$box" mv "$work/new" "$dst"
+        move_new "$work/new" "$dst"
     else
         move_contents "$dst" "$work/old"
+        # Recheck the actual displaced entries while they can still be restored.
+        if [ "$mode" = --install ]; then check_empty "$work/old"; fi
         swapping="$work $swapping"
         move_contents "$work/new" "$dst"
     fi
