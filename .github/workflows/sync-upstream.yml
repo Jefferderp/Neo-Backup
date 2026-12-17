@@ -72,7 +72,7 @@ jobs:
   build:
     needs: sync
     if: needs.sync.outputs.sha != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Includes Android SDK 37.1 and build-tools 37.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -87,7 +87,7 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 src/test/clone_profile.py
-          sdkmanager 'platforms;android-37.1' 'build-tools;37.0.0'
+
           ./gradlew --no-daemon --max-workers=2 -PforkBuild="$BUILD" testDebugUnitTest assembleRelease
           cp build/outputs/apk/release/*.apk unsigned.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -104,7 +104,7 @@ jobs:
     environment: apk-release
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       SHA: ${{ needs.sync.outputs.sha }}
@@ -118,7 +118,7 @@ jobs:
       - name: Check fork package and version
         shell: bash
         run: |
-          sdkmanager 'build-tools;37.0.0'
+
           tools="$ANDROID_HOME/build-tools/37.0.0"
           echo "$tools" >> "$GITHUB_PATH"
           "$tools/aapt2" dump badging unsigned.apk > manifest.txt
