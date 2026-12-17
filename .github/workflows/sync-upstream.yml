@@ -87,7 +87,6 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 src/test/clone_profile.py
-
           ./gradlew --no-daemon --max-workers=2 -PforkBuild="$BUILD" testDebugUnitTest assembleRelease
           cp build/outputs/apk/release/*.apk unsigned.apk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -118,7 +117,6 @@ jobs:
       - name: Check fork package and version
         shell: bash
         run: |
-
           tools="$ANDROID_HOME/build-tools/37.0.0"
           echo "$tools" >> "$GITHUB_PATH"
           "$tools/aapt2" dump badging unsigned.apk > manifest.txt
@@ -136,7 +134,10 @@ jobs:
           printf '%s' "$KEYSTORE" | base64 -d > "$key"
           apksigner sign --ks "$key" --ks-key-alias fork --ks-pass env:PASSWORD \
             --out NeoBackup.apk unsigned.apk
-          apksigner verify --print-certs NeoBackup.apk | grep -Fx "Signer #1 certificate SHA-256 digest: $CERT"
+          apksigner verify --print-certs NeoBackup.apk > certificates.txt
+          # Build Tools 37 prints 'V3.0 Signer:' rather than 'Signer #1'.
+          digests=$(grep -F 'certificate SHA-256 digest: ' certificates.txt | grep -oE '[0-9a-f]{64}$')
+          test "$digests" = "$CERT"
           sha256sum NeoBackup.apk > NeoBackup.apk.sha256
       - name: Publish GitHub Release
         shell: bash
