@@ -1,3 +1,18 @@
+## Clone to another Android profile (this fork)
+
+Open **Settings → Personal → Clone profiles**. The default is **Owner (0) → user 10**. Check the profile names and IDs in the dropdowns: Private Space may have a different ID. Use **Swap profiles** to reverse the direction, then **Save**. Each Neo Backup installation remembers its own choices. Neither endpoint depends on which profile is running Neo Backup.
+
+On the first tab, select one app and use **Clone to profile** in its context menu or full-page view. If the source is another profile, **Clone apps from profile …** on the first tab also lets you search by package name, including apps not installed locally. The source list stays separate from regular backups and restores. Check both profiles in the confirmation before proceeding.
+
+- Requires root and two running, unlocked profiles on the same device. Back up the destination first. Both copies are force-stopped and **the destination's app data is replaced**, not merged.
+- Android shares the installed base APK and splits between profiles. Neo Backup uses `pm install-existing` when needed, verifies the APK paths, then stages internal and device-protected data, external data, OBB files and media. This uses live data, including caches, not a saved backup or the backup filters.
+- Requires standard `/data/user`, `/data/user_de` and `/data/media` storage and free space for a staged copy. Don't launch either copy or stop a profile during transfer. Staging protects against ordinary copy failures, not a power loss. A newly installed app may remain installed after a failure.
+- Android Keystore keys, runtime permission grants, system accounts and profile policy are outside these six components. Apps with device- or profile-bound data may need sign-in or setup again.
+
+For a smoke test, use a disposable app with different data in each profile. Check that the target opens with the source state and no stale target files, that the source is unchanged, and that a locked target is rejected. Run `python3 src/test/clone_profile.py` for host-side transfer tests and `./gradlew testDebugUnitTest` for JVM tests.
+
+---
+
 <h1 align="center">
   <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Neo Backup's icon" width="128" height="128"/>
   <br>
@@ -28,19 +43,6 @@
 [![Neo Applications Banner](neo_banner.png)](https://github.com/NeoApplications)
 
 Neo Backup (formerly OAndBackupX) is a fork of the famous OAndBackup with the aim to bring OAndBackup to 202X and part of Neo Applications suite. For now the app is already fully rewritten, coming up would be making it robust and adding some lengthily planned features which could ease the backup/restore workflow with any device. Therefore all types of contribution are always welcome.
-
-## Clone to another Android profile (this fork)
-
-Open **Settings → Personal → Clone profiles**. The default is **Owner (0) → user 10**. Check the profile names and IDs in the dropdowns: Private Space may have a different ID. Use **Swap profiles** to reverse the direction, then **Save**. Each Neo Backup installation remembers its own choices. Neither endpoint depends on which profile is running Neo Backup.
-
-On the first tab, select one app and use **Clone to profile** in its context menu or full-page view. If the source is another profile, **Clone apps from profile …** on the first tab also lets you search by package name, including apps not installed locally. The source list stays separate from regular backups and restores. Check both profiles in the confirmation before proceeding.
-
-- Requires root and two running, unlocked profiles on the same device. Back up the destination first. Both copies are force-stopped and **the destination's app data is replaced**, not merged.
-- Android shares the installed base APK and splits between profiles. Neo Backup uses `pm install-existing` when needed, verifies the APK paths, then stages internal and device-protected data, external data, OBB files and media. This uses live data, including caches, not a saved backup or the backup filters.
-- Requires standard `/data/user`, `/data/user_de` and `/data/media` storage and free space for a staged copy. Don't launch either copy or stop a profile during transfer. Staging protects against ordinary copy failures, not a power loss. A newly installed app may remain installed after a failure.
-- Android Keystore keys, runtime permission grants, system accounts and profile policy are outside these six components. Apps with device- or profile-bound data may need sign-in or setup again.
-
-For a smoke test, use a disposable app with different data in each profile. Check that the target opens with the source state and no stale target files, that the source is unchanged, and that a locked target is rejected. Run `python3 src/test/clone_profile.py` for host-side transfer tests and `./gradlew testDebugUnitTest` for JVM tests.
 
 ## Features :abacus:
 
