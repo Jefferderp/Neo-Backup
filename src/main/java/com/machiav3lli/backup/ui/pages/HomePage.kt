@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -62,6 +63,7 @@ import com.machiav3lli.backup.R
 import com.machiav3lli.backup.data.entity.ColoringState
 import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.preferences.traceCompose
+import com.machiav3lli.backup.manager.actions.CloneAppAction
 import com.machiav3lli.backup.ui.activities.NeoActivity
 import com.machiav3lli.backup.ui.compose.component.ActionButton
 import com.machiav3lli.backup.ui.compose.component.ActionChip
@@ -78,6 +80,7 @@ import com.machiav3lli.backup.ui.compose.icons.phosphor.CircleWavyWarning
 import com.machiav3lli.backup.ui.compose.icons.phosphor.FunnelSimple
 import com.machiav3lli.backup.ui.compose.icons.phosphor.List
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Prohibit
+import com.machiav3lli.backup.ui.compose.icons.phosphor.User
 import com.machiav3lli.backup.ui.dialogs.BaseDialog
 import com.machiav3lli.backup.ui.dialogs.BatchActionDialogUI
 import com.machiav3lli.backup.ui.dialogs.CloneDialog
@@ -102,6 +105,7 @@ fun HomePage(
     val scope = rememberCoroutineScope()
     val paneNavigator = rememberListDetailPaneScaffoldNavigator<Any>()
 
+    val cloneProfiles by pref_cloneProfiles.state
     val mainState by viewModel.state.collectAsStateWithLifecycle()
     val schedules by viewModel.schedules.collectAsStateWithLifecycle()
     val updaterVisible = mainState.updatedPackages.isNotEmpty()
@@ -198,6 +202,17 @@ fun HomePage(
                                 ) {
                                     mActivity.navigateSortFilterSheet(NavItem.Home)
                                 }
+                            }
+                            // Keep remote apps out of the normal backup/restore selection.
+                            if (cloneProfiles.source != CloneAppAction.runningProfile) {
+                                ActionChip(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                    icon = Phosphor.User,
+                                    text = stringResource(R.string.clone_source_apps, cloneProfiles.source),
+                                    positive = true,
+                                    fullWidth = true,
+                                    onClick = clone::browse,
+                                )
                             }
                             HorizontalDivider(
                                 thickness = 2.dp,

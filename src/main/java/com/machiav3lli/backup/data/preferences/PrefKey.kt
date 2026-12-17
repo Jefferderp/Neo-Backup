@@ -59,6 +59,7 @@ object UserPrefKey {
     val ALT_BACKUP_DATE = booleanPreferencesKey("user.altBackupDate")
     val ALT_BLOCK_LAYOUT = booleanPreferencesKey("user.altBlockLayout")
     val OLD_BACKUPS = intPreferencesKey("user.oldBackups")
+    val CLONE_SOURCE = intPreferencesKey("user.cloneSource")
     val CLONE_TARGET = intPreferencesKey("user.cloneTarget")
 }
 

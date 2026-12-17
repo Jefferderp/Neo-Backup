@@ -31,7 +31,9 @@ Neo Backup (formerly OAndBackupX) is a fork of the famous OAndBackup with the ai
 
 ## Clone to another Android profile (this fork)
 
-Choose **Settings → Personal → Clone destination profile**. On the first tab, select one installed app and open its context menu, or open the app's full-page view. Choose **Clone to profile** and verify the destination before confirming.
+Open **Settings → Personal → Clone profiles**. The default is **Owner (0) → user 10**. Check the profile names and IDs in the dropdowns: Private Space may have a different ID. Use **Swap profiles** to reverse the direction, then **Save**. Each Neo Backup installation remembers its own choices. Neither endpoint depends on which profile is running Neo Backup.
+
+On the first tab, select one app and use **Clone to profile** in its context menu or full-page view. If the source is another profile, **Clone apps from profile …** on the first tab also lets you search by package name, including apps not installed locally. The source list stays separate from regular backups and restores. Check both profiles in the confirmation before proceeding.
 
 - Requires root and two running, unlocked profiles on the same device. Back up the destination first. Both copies are force-stopped and **the destination's app data is replaced**, not merged.
 - Android shares the installed base APK and splits between profiles. Neo Backup uses `pm install-existing` when needed, verifies the APK paths, then stages internal and device-protected data, external data, OBB files and media. This uses live data, including caches, not a saved backup or the backup filters.

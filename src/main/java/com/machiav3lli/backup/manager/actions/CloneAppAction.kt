@@ -2,9 +2,9 @@ package com.machiav3lli.backup.manager.actions
 
 import android.os.Process
 import com.machiav3lli.backup.BuildConfig
-import com.machiav3lli.backup.NeoApp
 import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.plugins.InternalShellScriptPlugin
+import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.quote
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.runAsRoot
 import com.machiav3lli.backup.manager.handler.ShellHandler.Companion.utilBoxQ
@@ -17,39 +17,70 @@ import kotlinx.coroutines.withContext
 object CloneAppAction {
     private val cloneLock = Mutex()
     private val userInfo = Regex("""UserInfo\{(\d+):(.*):[0-9a-fA-F]+}""")
+    private val verboseUser = Regex("""^\s*\d+: id=(\d+), name=(.*), type=([^,]+), flags=""")
+    private val packageUid = Regex("""package:([a-zA-Z0-9_][a-zA-Z0-9_.]*)\s+uid:(\d+)""")
     private const val UID_RANGE = 100000
 
-    // Use our process UID rather than a Binder caller or the foreground user.
-    private val source: Int get() = Process.myUid() / UID_RANGE
+    val runningProfile: Int get() = Process.myUid() / UID_RANGE
 
-    fun canClone(app: Package) = app.isApp && app.isInstalled &&
-            app.packageName != BuildConfig.APPLICATION_ID
+    // Local installation state says nothing about the configured source.
+    fun canClone(app: Package) = app.isApp && app.packageName != BuildConfig.APPLICATION_ID
 
-    internal fun parseTargets(lines: List<String>, source: Int): Map<Int, String> = buildMap {
+    internal fun parseProfiles(lines: List<String>): Map<Int, String> = buildMap {
         for (line in lines) {
-            val match = userInfo.find(line) ?: continue
+            val match = verboseUser.find(line) ?: userInfo.find(line) ?: continue
             val id = match.groupValues[1].toIntOrNull() ?: continue
-            if (id != source) put(id, "${match.groupValues[2]} ($id)")
+            val name = match.groupValues[2].takeUnless { it.isBlank() || it == "null" }
+            val type = match.groupValues.getOrNull(3)?.removePrefix("android.os.usertype.")
+            val label = when {
+                type == "profile.PRIVATE" -> "Private Space"
+                name != null -> name
+                id == 0 -> "Owner"
+                else -> type ?: "Profile"
+            }
+            put(id, "$label ($id)")
         }
     }
 
-    suspend fun targets(): Map<Int, String> = withContext(Dispatchers.IO) {
-        parseTargets(runAsRoot("pm list users").out, source)
+    suspend fun profiles(): Map<Int, String> = withContext(Dispatchers.IO) {
+        // Standard output supplies the inventory. Enrich it where Android reports user types.
+        val users = parseProfiles(runAsRoot("pm list users").out)
+        val verbose = runAsRoot("cmd user list -v", throwFail = false)
+        if (!verbose.isSuccess) users else users + parseProfiles(verbose.out).filterKeys { it in users }
     }
 
-    suspend fun run(app: Package, target: Int) = withContext(Dispatchers.IO) {
+    internal fun parsePackages(lines: List<String>, source: Int, ownAppId: Int): Map<String, Int> = buildMap {
+        for (line in lines) {
+            val (pkg, uidText) = packageUid.matchEntire(line.trim())?.destructured ?: continue
+            val uid = uidText.toIntOrNull() ?: continue
+            if (uid / UID_RANGE != source) continue
+            val appId = uid % UID_RANGE
+            if (pkg != BuildConfig.APPLICATION_ID && appId != ownAppId) put(pkg, appId)
+        }
+    }
+
+    // PackageManager in the app process cannot see apps installed only in Private Space.
+    suspend fun sourceApps(source: Int, pkg: String? = null): Map<String, Int> = withContext(Dispatchers.IO) {
+        require(source >= 0)
+        check(runAsRoot("am get-started-user-state $source").out.singleOrNull() == "RUNNING_UNLOCKED") {
+            "Start and unlock profile $source"
+        }
+        val filter = pkg?.let { " ${quote(it)}" }.orEmpty()
+        val lines = runAsRoot("pm list packages -U --user $source$filter").out
+        parsePackages(lines, source, Process.myUid() % UID_RANGE)
+    }
+
+    suspend fun run(pkg: String, route: CloneProfiles.Resolved, expectedAppId: Int) = withContext(Dispatchers.IO) {
         cloneLock.withLock {
-            require(canClone(app)) { "Select an installed app" }
-            require(target in targets()) { "Invalid destination profile" }
-            val pkg = app.packageName
-            val info = NeoApp.NB.packageManager.getApplicationInfo(pkg, 0)
-            require(info.uid / UID_RANGE == source && info.uid != Process.myUid()) {
-                "Invalid source profile or package"
-            }
+            require(route.ids.resolve(profiles()) == route) { "Clone profiles changed" }
+            val (source, target) = route.ids
+            // pm's package filter is a substring match. Require the exact package and UID.
+            val appId = sourceApps(source, pkg)[pkg]
+            require(appId == expectedAppId) { "Source package changed or not installed in profile $source" }
             val script = checkNotNull(InternalShellScriptPlugin.findScript("clone")) {
                 "Clone script not available"
             }
-            val command = "sh ${quote(script)} $utilBoxQ ${quote(pkg)} $source $target ${info.uid % UID_RANGE}"
+            val command = "sh ${quote(script)} $utilBoxQ ${quote(pkg)} $source $target $appId"
             val result = runAsRoot(command, throwFail = false)
             check(result.isSuccess) {
                 result.err.joinToString("\n").ifBlank { "Clone failed (exit ${result.code})" }

@@ -2,39 +2,52 @@ package com.machiav3lli.backup.ui.dialogs
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.viewModelScope
 import com.machiav3lli.backup.R
 import com.machiav3lli.backup.data.entity.Package
+import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction
-import com.machiav3lli.backup.ui.pages.pref_cloneTarget
+import com.machiav3lli.backup.ui.pages.pref_cloneProfiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal sealed interface CloneState {
     data object Checking : CloneState
-    data object NoTarget : CloneState
-    class Confirm(val app: Package, val target: Int, val label: String) : CloneState
+    data object InvalidProfiles : CloneState
+    class Browse(val route: CloneProfiles.Resolved, val apps: Map<String, Int>) : CloneState
+    class Confirm(
+        val route: CloneProfiles.Resolved,
+        val pkg: String,
+        val appId: Int,
+        val label: String,
+    ) : CloneState
     class Running(val request: Confirm) : CloneState
     class Success(val request: Confirm) : CloneState
-    class Failure(val message: String?, val loading: Boolean = false) : CloneState
+    class Failure(val message: String?) : CloneState
 }
 
 // Owned by HomePage, not by the transient popup or the app's lazy grid item.
@@ -44,19 +57,43 @@ internal class CloneViewModel : ViewModel() {
     private var lookup: Job? = null
 
     fun request(app: Package) {
-        if (state != null || !CloneAppAction.canClone(app)) return
+        if (CloneAppAction.canClone(app)) load(app)
+    }
+
+    fun browse() = load(null)
+
+    private fun load(app: Package?) {
+        if (state != null) return
         state = CloneState.Checking
         lookup = viewModelScope.launch {
             state = try {
-                val target = pref_cloneTarget.flow().first()
-                val label = if (target >= 0) CloneAppAction.targets()[target] else null
-                if (label == null) CloneState.NoTarget else CloneState.Confirm(app, target, label)
+                val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
+                if (route == null) {
+                    CloneState.InvalidProfiles
+                } else {
+                    val source = route.ids.source
+                    val pkg = app?.packageName
+                    val apps = CloneAppAction.sourceApps(source, pkg)
+                    if (pkg == null) {
+                        CloneState.Browse(route, apps)
+                    } else {
+                        val appId = checkNotNull(apps[pkg]) { "$pkg is not available in ${route.from}" }
+                        val label = if (app.packageLabel == pkg) pkg else "${app.packageLabel} ($pkg)"
+                        CloneState.Confirm(route, pkg, appId, label)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                CloneState.Failure(e.message, loading = true)
+                CloneState.Failure(e.message)
             }
         }
+    }
+
+    fun select(pkg: String) {
+        val browser = state as? CloneState.Browse ?: return
+        val appId = browser.apps[pkg] ?: return
+        state = CloneState.Confirm(browser.route, pkg, appId, pkg)
     }
 
     fun confirm() {
@@ -64,13 +101,11 @@ internal class CloneViewModel : ViewModel() {
         state = CloneState.Running(request)
         viewModelScope.launch {
             state = try {
-                // Never silently substitute a changed destination after confirmation.
-                if (pref_cloneTarget.flow().first() != request.target ||
-                    CloneAppAction.targets()[request.target] != request.label
-                ) {
-                    CloneState.NoTarget
+                // Never silently substitute either endpoint after confirmation.
+                if (pref_cloneProfiles.readForClone() != request.route.ids) {
+                    CloneState.InvalidProfiles
                 } else {
-                    CloneAppAction.run(request.app, request.target)
+                    CloneAppAction.run(request.pkg, request.route, request.appId)
                     CloneState.Success(request)
                 }
             } catch (e: CancellationException) {
@@ -90,26 +125,26 @@ internal class CloneViewModel : ViewModel() {
 
 @Composable
 internal fun CloneDialog(model: CloneViewModel) {
+    // Cancel pending lookups when leaving Home; dismiss() preserves running clones.
+    LifecycleStartEffect(model) {
+        onStopOrDispose { model.dismiss() }
+    }
     val state = model.state ?: return
     val message = when (state) {
         CloneState.Checking -> stringResource(R.string.loading_list)
-        CloneState.NoTarget -> stringResource(
-            R.string.clone_choose_target,
+        CloneState.InvalidProfiles -> stringResource(
+            R.string.clone_choose_profiles,
             stringResource(R.string.prefs_user_short),
-            stringResource(R.string.prefs_clone_target),
+            stringResource(R.string.prefs_clone_profiles),
         )
-        is CloneState.Confirm -> stringResource(
-            R.string.clone_confirm, state.app.packageLabel, state.app.packageName, state.label
-        )
-        is CloneState.Running -> stringResource(
-            R.string.clone_progress, state.request.app.packageLabel, state.request.label
-        )
-        is CloneState.Success -> stringResource(
-            R.string.clone_success, state.request.app.packageLabel, state.request.label
-        )
-        is CloneState.Failure -> stringResource(
-            if (state.loading) R.string.clone_profiles_error else R.string.clone_error
-        ) + (state.message?.let { "\n$it" } ?: "")
+        is CloneState.Confirm -> state.message(R.string.clone_confirm)
+        is CloneState.Running -> state.request.message(R.string.clone_progress)
+        is CloneState.Success -> state.request.message(R.string.clone_success)
+        is CloneState.Failure -> stringResource(R.string.clone_error) + (state.message?.let { "\n$it" } ?: "")
+        is CloneState.Browse -> {
+            SourceAppPicker(state, model::select, model::dismiss)
+            return
+        }
     }
     AlertDialog(
         onDismissRequest = model::dismiss,
@@ -133,6 +168,43 @@ internal fun CloneDialog(model: CloneViewModel) {
             if (state is CloneState.Confirm || state is CloneState.Checking) {
                 TextButton(onClick = model::dismiss) { Text(stringResource(R.string.dialogCancel)) }
             }
+        },
+    )
+}
+
+@Composable
+private fun CloneState.Confirm.message(id: Int) = stringResource(id, label, route.from, route.to)
+
+@Composable
+private fun SourceAppPicker(state: CloneState.Browse, select: (String) -> Unit, dismiss: () -> Unit) {
+    // Do not persist Private Space's inventory in the local database or saved UI state.
+    var query by remember { mutableStateOf("") }
+    val matches = remember(state, query) {
+        state.apps.keys.filter { it.contains(query.trim(), ignoreCase = true) }.sorted()
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("${state.route.from} → ${state.route.to}") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(stringResource(R.string.searchHint)) },
+                    singleLine = true,
+                )
+                if (matches.isEmpty()) Text(stringResource(R.string.clone_no_apps))
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(matches, key = { it }) { pkg ->
+                        TextButton(onClick = { select(pkg) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(pkg, Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = dismiss) { Text(stringResource(R.string.dialogCancel)) }
         },
     )
 }

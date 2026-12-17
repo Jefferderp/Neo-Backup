@@ -25,7 +25,7 @@ unlocked() {
 unlocked "$source_id"
 unlocked "$target_id"
 # Android shares package code across users. Check the complete base + split list.
-apks=$(pm path --user "$source_id" "$pkg")
+apks=$(pm path --user "$source_id" "$pkg") || fail 'Source package is not installed'
 case "$apks" in package:*) ;; *) fail 'Source package is not installed' ;; esac
 installed=$(pm path --user "$target_id" "$pkg" 2>/dev/null) || installed=''
 if [ -z "$installed" ]; then
@@ -186,6 +186,7 @@ done
 # No data is replaced until every copy, permission change and relabel succeeds.
 unlocked "$source_id"
 unlocked "$target_id"
+[ "$(pm path --user "$source_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
 [ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
 am force-stop --user "$target_id" "$pkg"
 for work in $work_dirs; do

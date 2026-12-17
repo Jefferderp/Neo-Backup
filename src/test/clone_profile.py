@@ -20,7 +20,7 @@ class CloneTest(unittest.TestCase):
         self.mock('pm', '''
 case "$1" in
   path)
-    if [ "$3" = 10 ] && [ ! -e installed ]; then exit "${ABSENT_STATUS:-1}"; fi
+    if [ "$3" = "${MISSING_USER:-10}" ] && [ ! -e installed ]; then exit "${ABSENT_STATUS:-1}"; fi
     echo package:/base.apk
     if [ "$3" != 10 ] || [ -z "$MISMATCH" ]; then echo package:/split.apk; fi ;;
   install-existing) touch installed ;;
@@ -98,6 +98,14 @@ exec "$@"''')
                 self.assertEqual((path / '.hidden file').read_text(), tree)
                 self.assertFalse((path / 'stale').exists())
 
+    def test_absent_source_must_not_install_or_stop_either_copy(self):
+        result = self.clone(source='10', target='0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Source package is not installed', result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertNotIn('install-existing', calls)
+        self.assertNotIn('force-stop', calls)
+
     def test_secondary_profile_to_owner(self):
         (self.root / 'installed').touch()
         result = self.clone(source='10', target='0')
@@ -106,6 +114,17 @@ exec "$@"''')
             owner, secondary = self.pair(tree)
             self.assertEqual((owner / 'stale').read_text(), 'old')
             self.assertEqual((secondary / 'stale').read_text(), 'old')
+            self.assertFalse((owner / '.hidden file').exists())
+
+    def test_private_space_only_install_into_owner(self):
+        result = self.clone(source='10', target='0', MISSING_USER='0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertIn(f'pm install-existing --user 0 {PKG}', calls)
+        self.assertIn('chown -Rh 10123:10123 ', calls)
+        for tree in PATHS:
+            owner, private = self.pair(tree)
+            self.assertEqual((owner / 'stale').read_text(), (private / 'stale').read_text())
             self.assertFalse((owner / '.hidden file').exists())
 
     def test_empty_pm_path_with_zero_status_triggers_install(self):
