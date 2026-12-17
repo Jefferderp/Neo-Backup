@@ -29,6 +29,17 @@
 
 Neo Backup (formerly OAndBackupX) is a fork of the famous OAndBackup with the aim to bring OAndBackup to 202X and part of Neo Applications suite. For now the app is already fully rewritten, coming up would be making it robust and adding some lengthily planned features which could ease the backup/restore workflow with any device. Therefore all types of contribution are always welcome.
 
+## Clone to another Android profile (this fork)
+
+Choose **Settings → Personal → Clone destination profile**. On the first tab, select one installed app and open its context menu, or open the app's full-page view. Choose **Clone to profile** and verify the destination before confirming.
+
+- Requires root and two running, unlocked profiles on the same device. Back up the destination first. Both copies are force-stopped and **the destination's app data is replaced**, not merged.
+- Android shares the installed base APK and splits between profiles. Neo Backup uses `pm install-existing` when needed, verifies the APK paths, then stages internal and device-protected data, external data, OBB files and media. This uses live data, including caches, not a saved backup or the backup filters.
+- Requires standard `/data/user`, `/data/user_de` and `/data/media` storage and free space for a staged copy. Don't launch either copy or stop a profile during transfer. Staging protects against ordinary copy failures, not a power loss. A newly installed app may remain installed after a failure.
+- Android Keystore keys, runtime permission grants, system accounts and profile policy are outside these six components. Apps with device- or profile-bound data may need sign-in or setup again.
+
+For a smoke test, use a disposable app with different data in each profile. Check that the target opens with the source state and no stale target files, that the source is unchanged, and that a locked target is rejected. Run `python3 src/test/clone_profile.py` for host-side transfer tests and `./gradlew testDebugUnitTest` for JVM tests.
+
 ## Features :abacus:
 
 * It requires root and allows you to backup individual apps and their data.

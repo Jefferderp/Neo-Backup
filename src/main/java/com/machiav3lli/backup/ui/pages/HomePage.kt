@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.machiav3lli.backup.ALT_MODE_APK
 import com.machiav3lli.backup.ALT_MODE_BOTH
@@ -79,6 +80,8 @@ import com.machiav3lli.backup.ui.compose.icons.phosphor.List
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Prohibit
 import com.machiav3lli.backup.ui.dialogs.BaseDialog
 import com.machiav3lli.backup.ui.dialogs.BatchActionDialogUI
+import com.machiav3lli.backup.ui.dialogs.CloneDialog
+import com.machiav3lli.backup.ui.dialogs.CloneViewModel
 import com.machiav3lli.backup.ui.dialogs.GlobalBlockListDialogUI
 import com.machiav3lli.backup.ui.navigation.NavItem
 import com.machiav3lli.backup.utils.altModeToMode
@@ -95,6 +98,7 @@ fun HomePage(
 ) {
     // TODO include tags in search
     val mActivity = LocalActivity.current as NeoActivity
+    val clone = remember(mActivity) { ViewModelProvider(mActivity)[CloneViewModel::class.java] }
     val scope = rememberCoroutineScope()
     val paneNavigator = rememberListDetailPaneScaffoldNavigator<Any>()
 
@@ -280,6 +284,7 @@ fun HomePage(
                                             )
                                         },
                                         onClick = {
+                                            menuPackage = null
                                             menuExpanded.value = true
                                         },
                                     )
@@ -314,6 +319,7 @@ fun HomePage(
                                 toggleSelection = viewModel::toggleSelection,
                                 onUpdateBlocklist = viewModel::updateBlocklist,
                                 onUpdateSchedule = viewModel::updateSchedule,
+                                onClone = clone::request,
                                 openSheet = { item ->
                                     scope.launch {
                                         paneNavigator.navigateTo(
@@ -336,12 +342,15 @@ fun HomePage(
                 AnimatedPane {
                     AppPage(
                         packageName = packageName,
+                        onClone = clone::request,
                         onDismiss = onDismiss,
                     )
                 }
             }
         }
     )
+
+    CloneDialog(clone)
 
     if (openBlocklist.value) BaseDialog(onDismiss = { openBlocklist.value = false }) {
         GlobalBlockListDialogUI(

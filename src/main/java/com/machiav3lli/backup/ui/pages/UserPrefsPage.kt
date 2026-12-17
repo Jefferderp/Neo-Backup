@@ -38,6 +38,7 @@ fun UserPrefsPage() {
         pref_languages,
         pref_neoTheme,
         pref_pathBackupFolder,
+        pref_cloneTarget,
         pref_deviceLock,
         pref_biometricLock,
         pref_multilineInfoChips,
@@ -96,6 +97,7 @@ private val neoPrefs: NeoPrefs by lazy { get(NeoPrefs::class.java) }
 val pref_languages: PrefList get() = neoPrefs.languages
 val pref_neoTheme: PrefTheme get() = neoPrefs.neoTheme
 val pref_pathBackupFolder: PrefEditString get() = neoPrefs.pathBackupFolder
+val pref_cloneTarget: PrefInt get() = neoPrefs.cloneTarget
 val pref_deviceLock: PrefBoolean get() = neoPrefs.deviceLock
 val pref_biometricLock: PrefBoolean get() = neoPrefs.biometricLock
 val pref_multilineInfoChips: PrefBoolean get() = neoPrefs.multilineInfoChips

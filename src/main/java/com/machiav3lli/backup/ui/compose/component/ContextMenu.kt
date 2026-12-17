@@ -36,18 +36,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.machiav3lli.backup.MODE_ALL
 import com.machiav3lli.backup.MODE_UNSET
 import com.machiav3lli.backup.MenuAction
 import com.machiav3lli.backup.NeoApp
+import com.machiav3lli.backup.R
 import com.machiav3lli.backup.batchModes
 import com.machiav3lli.backup.data.dbs.entity.Schedule
 import com.machiav3lli.backup.data.entity.IntPref
 import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.preferences.traceContextMenu
 import com.machiav3lli.backup.data.repository.SelectionsRepository
+import com.machiav3lli.backup.manager.actions.CloneAppAction
 import com.machiav3lli.backup.manager.handler.BackupRestoreHelper
 import com.machiav3lli.backup.manager.handler.LogsHandler.Companion.unexpectedException
 import com.machiav3lli.backup.manager.handler.ShellCommands
@@ -632,6 +635,7 @@ fun MainPackageContextMenu(
     toggleSelection: (String) -> Unit,
     onUpdateBlocklist: (Set<String>) -> Unit,
     onUpdateSchedule: (Schedule) -> Unit,
+    onClone: (Package) -> Unit,
     openSheet: (Package) -> Unit = {},
 ) {
     val activity = LocalActivity.current as NeoActivity
@@ -708,6 +712,21 @@ fun MainPackageContextMenu(
 
             HorizontalDivider() //------------------------------------------------------------------
         }
+
+        // The selection FAB has no packageItem. Never infer a single target from a filtered batch.
+        val single = selection.singleOrNull()?.let { name ->
+            productsList.firstOrNull { it.packageName == name }
+        }
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.clone_to_profile)) },
+            enabled = single != null && CloneAppAction.canClone(single),
+            onClick = {
+                if (single != null) {
+                    expanded.value = false
+                    onClone(single)
+                }
+            }
+        )
 
         DropdownMenuItem(
             enabled = false, onClick = {},

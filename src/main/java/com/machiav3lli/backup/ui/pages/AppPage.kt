@@ -73,6 +73,7 @@ import com.machiav3lli.backup.data.dbs.entity.Schedule
 import com.machiav3lli.backup.data.entity.Package
 import com.machiav3lli.backup.data.preferences.traceCompose
 import com.machiav3lli.backup.exodusUrl
+import com.machiav3lli.backup.manager.actions.CloneAppAction
 import com.machiav3lli.backup.manager.handler.ShellCommands
 import com.machiav3lli.backup.manager.handler.ShellCommands.Companion.currentProfile
 import com.machiav3lli.backup.manager.handler.ShellHandler
@@ -83,6 +84,7 @@ import com.machiav3lli.backup.ui.activities.NeoActivity
 import com.machiav3lli.backup.ui.compose.component.BackupItem
 import com.machiav3lli.backup.ui.compose.component.IconTextButton
 import com.machiav3lli.backup.ui.compose.component.InfoChipsBlock
+import com.machiav3lli.backup.ui.compose.component.OutlinedActionButton
 import com.machiav3lli.backup.ui.compose.component.OutlinedIconTextButton
 import com.machiav3lli.backup.ui.compose.component.PackageIcon
 import com.machiav3lli.backup.ui.compose.component.RoundButton
@@ -102,6 +104,7 @@ import com.machiav3lli.backup.ui.compose.icons.phosphor.NotePencil
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Prohibit
 import com.machiav3lli.backup.ui.compose.icons.phosphor.ProhibitInset
 import com.machiav3lli.backup.ui.compose.icons.phosphor.TrashSimple
+import com.machiav3lli.backup.ui.compose.icons.phosphor.User
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Warning
 import com.machiav3lli.backup.ui.compose.icons.phosphor.X
 import com.machiav3lli.backup.ui.compose.show
@@ -121,6 +124,7 @@ import timber.log.Timber
 fun AppPage(
     packageName: String,
     viewModel: AppVM = koinNeoViewModel(),
+    onClone: (Package) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -384,6 +388,14 @@ fun AppPage(
                             }
                         )
                     }
+                }
+                item(span = { GridItemSpan(columns) }) {
+                    OutlinedActionButton(
+                        icon = Phosphor.User,
+                        text = stringResource(R.string.clone_to_profile),
+                        enabled = pkg.packageName == packageName && CloneAppAction.canClone(pkg),
+                        onClick = { onClone(pkg) },
+                    )
                 }
                 item(span = { GridItemSpan(columns) }) {
                     Column(

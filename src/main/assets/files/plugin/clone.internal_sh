@@ -1,0 +1,205 @@
+#!/system/bin/sh
+# Run in a separate root shell. All paths are derived here, never from a backup.
+set -eu
+umask 077
+box=$1
+pkg=$2
+source_id=$3
+target_id=$4
+app_id=$5
+base=/data
+
+fail() { echo "$*" >&2; exit 1; }
+case "$pkg" in ''|.*|*[!a-zA-Z0-9_.]*) fail 'Invalid package' ;; esac
+for n in "$source_id" "$target_id" "$app_id"; do
+    case "$n" in ''|*[!0-9]*|0?*) fail 'Invalid ID' ;; esac
+done
+[ "$source_id" != "$target_id" ] || fail 'Select a different profile'
+source_uid=$((source_id * 100000 + app_id))
+target_uid=$((target_id * 100000 + app_id))
+
+unlocked() {
+    [ "$(am get-started-user-state "$1")" = RUNNING_UNLOCKED ] || fail "Start and unlock profile $1"
+}
+
+unlocked "$source_id"
+unlocked "$target_id"
+# Android shares package code across users. Check the complete base + split list.
+apks=$(pm path --user "$source_id" "$pkg")
+case "$apks" in package:*) ;; *) fail 'Source package is not installed' ;; esac
+installed=$(pm path --user "$target_id" "$pkg" 2>/dev/null) || installed=''
+if [ -z "$installed" ]; then
+    pm install-existing --user "$target_id" "$pkg"
+fi
+[ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Target APKs do not match'
+
+# Use the real backing storage, not the caller's emulated-storage view.
+for user in "$source_id" "$target_id"; do
+    android=$base/media/$user/Android
+    if [ ! -d "$android" ] || [ -L "$android" ]; then fail "Storage unavailable for profile $user"; fi
+done
+am force-stop --user "$source_id" "$pkg"
+am force-stop --user "$target_id" "$pkg"
+
+# Never rename the package manager's CE/DE roots: Android tracks their inodes.
+move_contents() {
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            "$box" mv "$entry" "$2/" || return 1
+        fi
+    done
+}
+
+# Work directories only contain fixed paths and mktemp's alphanumeric suffix.
+work_dirs=
+created=
+swapping=
+committed=false
+recover() {
+    if [ -d "$work/removed" ]; then
+        "$box" mv "$work/removed" "$dst"
+        return $?
+    fi
+    case " $created " in
+        *" $work "*)
+            if [ -d "$dst" ]; then "$box" mv "$dst" "$work/partial"; fi
+            return $? ;;
+    esac
+    case " $swapping " in
+        *" $work "*) move_contents "$dst" "$work/partial" || return 1 ;;
+    esac
+    if [ -d "$work/old" ]; then move_contents "$work/old" "$dst"; fi
+}
+
+cleanup() {
+    status=$?
+    trap - EXIT
+    for work in $work_dirs; do
+        dst=${work%/*}/$pkg
+        if ! $committed && ! recover; then
+            echo "Recovery needed: $work" >&2
+            status=1
+            continue
+        fi
+        "$box" rm -rf "$work" || status=1
+    done
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Translate per-user external storage groups; system groups (e.g. media_rw) are global.
+map_id() {
+    if [ "$1" -ge 10000 ] && [ "$(( $1 / 100000 ))" = "$source_id" ]; then
+        echo $((target_id * 100000 + $1 % 100000))
+    else
+        echo "$1"
+    fi
+}
+
+# A failed stat is not proof of absence. Check the first missing component
+# against a readable parent before skipping a tree or removing stale data.
+verify_absent() {
+    missing=$1
+    if [ ! -d "${1%/*}" ]; then missing=${1%/*}; fi
+    parent=${missing%/*}
+    if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then fail "Cannot access: $parent"; fi
+    entries=$("$box" ls -A1 "$parent") || fail "Cannot list: $parent"
+    nl='
+'
+    case "$nl$entries$nl" in
+        *"$nl${missing##*/}$nl"*) fail "Cannot stat: $missing" ;;
+    esac
+}
+
+for kind in user user_de data obb media; do
+    case "$kind" in
+        user|user_de)
+            src=$base/$kind/$source_id/$pkg
+            dst=$base/$kind/$target_id/$pkg
+            for dir in "$src" "$dst"; do
+                if [ ! -d "$dir" ] || [ -L "$dir" ]; then fail "Missing $kind directory: $dir"; fi
+            done
+            [ "$("$box" stat -c %u "$src")" = "$source_uid" ] || fail "Unexpected owner: $src"
+            [ "$("$box" stat -c %u "$dst")" = "$target_uid" ] || fail "Unexpected owner: $dst"
+            owner=$target_uid:$target_uid
+            ;;
+        *)
+            src=$base/media/$source_id/Android/$kind/$pkg
+            dst=$base/media/$target_id/Android/$kind/$pkg
+            for dir in "${src%/*}" "${dst%/*}" "$src" "$dst"; do
+                [ ! -L "$dir" ] || fail "Unsafe storage path: $dir"
+                [ ! -e "$dir" ] || [ -d "$dir" ] || fail "Not a directory: $dir"
+            done
+            if [ ! -d "$dst" ]; then
+                verify_absent "$dst"
+                if [ ! -d "$src" ]; then
+                    verify_absent "$src"
+                    continue
+                fi
+            fi
+            if [ ! -d "${dst%/*}" ]; then
+                mkdir -m 2770 "${dst%/*}"
+                "$box" chown "$("$box" stat -c '%u:%g' "${src%/*}")" "${dst%/*}"
+                restorecon "${dst%/*}"
+            fi
+            if [ -d "$src" ]; then
+                uid=$("$box" stat -c %u "$src")
+                gid=$("$box" stat -c %g "$src")
+                owner=$(map_id "$uid"):$(map_id "$gid")
+            fi
+            ;;
+    esac
+    if [ -d "$src" ] && [ -d "$dst" ]; then
+        # Some devices share OBB storage between users. Never clear a shared tree.
+        src_inode=$("$box" stat -c '%d:%i' "$src")
+        dst_inode=$("$box" stat -c '%d:%i' "$dst")
+        if [ "$src_inode" = "$dst_inode" ]; then continue; fi
+    fi
+    work=$("$box" mktemp -d "${dst%/*}/.nb-clone.XXXXXXXX")
+    work_dirs="$work $work_dirs"
+    if [ -d "$src" ]; then
+        mkdir "$work/old" "$work/partial"
+        "$box" cp -a "$src" "$work/new"
+        "$box" chown -Rh "$owner" "$work/new"
+        if [ "$kind" = user ] || [ "$kind" = user_de ]; then
+            for cache in "$work/new/cache" "$work/new/code_cache"; do
+                if [ -d "$cache" ] && [ ! -L "$cache" ]; then
+                    "$box" chown -Rh "$target_uid:$((target_uid + 10000))" "$cache"
+                fi
+            done
+        fi
+        reference=$dst
+        if [ ! -d "$reference" ]; then reference=${dst%/*}; fi
+        label=$(ls -Zd "$reference")
+        label=${label%% *}
+        case "$label" in
+            u:*) chcon -Rh "$label" "$work/new" ;;
+            *) fail "Cannot read SELinux context: $reference" ;;
+        esac
+    else
+        case "$kind" in user|user_de) fail "Source disappeared: $src" ;; esac
+        verify_absent "$src"
+    fi
+done
+
+# No data is replaced until every copy, permission change and relabel succeeds.
+unlocked "$source_id"
+unlocked "$target_id"
+[ "$(pm path --user "$target_id" "$pkg")" = "$apks" ] || fail 'Package changed during clone'
+am force-stop --user "$target_id" "$pkg"
+for work in $work_dirs; do
+    dst=${work%/*}/$pkg
+    [ ! -L "$dst" ] || fail "Unsafe destination: $dst"
+    if [ ! -d "$work/new" ]; then
+        "$box" mv "$dst" "$work/removed"
+    elif [ ! -d "$dst" ]; then
+        created="$work $created"
+        "$box" mv "$work/new" "$dst"
+    else
+        move_contents "$dst" "$work/old"
+        swapping="$work $swapping"
+        move_contents "$work/new" "$dst"
+    fi
+done
+committed=true

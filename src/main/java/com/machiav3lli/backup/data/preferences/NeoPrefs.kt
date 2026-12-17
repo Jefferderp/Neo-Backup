@@ -35,6 +35,7 @@ import com.machiav3lli.backup.data.entity.SortFilterModel
 import com.machiav3lli.backup.encryptionModes
 import com.machiav3lli.backup.manager.handler.PGPHandler
 import com.machiav3lli.backup.possibleMainFilters
+import com.machiav3lli.backup.ui.compose.component.CloneTargetPreference
 import com.machiav3lli.backup.ui.compose.component.StringEditPreference
 import com.machiav3lli.backup.ui.compose.component.StringPreference
 import com.machiav3lli.backup.ui.compose.icons.Phosphor
@@ -70,6 +71,7 @@ import com.machiav3lli.backup.ui.compose.icons.phosphor.TextAa
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Textbox
 import com.machiav3lli.backup.ui.compose.icons.phosphor.Translate
 import com.machiav3lli.backup.ui.compose.icons.phosphor.TrashSimple
+import com.machiav3lli.backup.ui.compose.icons.phosphor.User
 import com.machiav3lli.backup.ui.navigation.NavRoute
 import com.machiav3lli.backup.ui.pages.pref_restartAppOnLanguageChange
 import com.machiav3lli.backup.utils.StorageLocationNotConfiguredException
@@ -426,6 +428,18 @@ class NeoPrefs private constructor(val context: Context) : KoinComponent {
         defaultValue = true,
         dataStore = dataStore,
         dataStoreKey = UserPrefKey.SINGULAR_BACKUP_RESTORE,
+    )
+
+    // Profile IDs are local to this device. Keep them out of settings exports.
+    val cloneTarget = PrefInt(
+        titleId = R.string.prefs_clone_target,
+        icon = Phosphor.User,
+        defaultValue = -1,
+        entries = emptyList(),
+        private = true,
+        dataStore = dataStore,
+        dataStoreKey = UserPrefKey.CLONE_TARGET,
+        UI = { pref, _, index, size -> CloneTargetPreference(pref as PrefInt, index, size) },
     )
 
     val newAndUpdatedNotification = PrefBoolean(
