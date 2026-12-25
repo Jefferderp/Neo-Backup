@@ -20,7 +20,12 @@ internal object CloneBatch {
         val skipped: Map<String, Skip>,
         val problem: Problem?,
         val detail: String? = null,
-    ) : CloneState
+        val items: Map<String, Item> = emptyMap(),
+    ) : CloneState {
+        val complete = problem == null && failed == null && skipped.isEmpty() && unattempted.isEmpty() &&
+            outcomes.isNotEmpty() && outcomes.keys == items.keys &&
+            outcomes.values.all { it is Outcome.Committed && it.cleanup.isEmpty() }
+    }
 
     data class Candidate(val pkg: String, val label: String = pkg, val eligible: Boolean = true)
 
@@ -77,7 +82,7 @@ internal object CloneBatch {
         fun report(problem: Problem?, detail: String? = null) = Report(
             request.route, outcomes, active,
             request.items.drop(outcomes.size).map { it.pkg }.filterNot { it == active },
-            request.skipped, problem, detail,
+            request.skipped, problem, detail, request.items.associateBy { it.pkg },
         )
 
         if (!request.plan.canRun(request.overwriteAccepted)) return report(Problem.NOT_CONFIRMED)

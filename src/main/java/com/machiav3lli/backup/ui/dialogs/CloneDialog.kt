@@ -50,9 +50,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 internal fun Package.cloneCandidate() = Candidate(
-    packageName, if (packageLabel == packageName) packageName else "$packageLabel ($packageName)",
-    CloneAppAction.canClone(this),
+    packageName, packageLabel.ifBlank { packageName }, CloneAppAction.canClone(this),
 )
+
+internal val Item.qualifiedLabel: String
+    get() = if (label == pkg) pkg else "$label ($pkg)"
 
 internal sealed interface CloneState {
     data object Checking : CloneState
@@ -198,7 +200,14 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
     }
     AlertDialog(
         onDismissRequest = model::dismiss,
-        title = { Text(stringResource(R.string.clone_to_profile)) },
+        title = {
+            Text(when {
+                state !is CloneBatch.Report -> stringResource(R.string.clone_to_profile)
+                !state.complete -> stringResource(R.string.clone_results)
+                state.items.size == 1 -> stringResource(R.string.clone_complete)
+                else -> stringResource(R.string.clone_batch_success, state.items.size)
+            })
+        },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 val announcement = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
@@ -229,7 +238,7 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
 private fun progressMessage(request: CloneState.Review): String {
     val single = request.items.singleOrNull()
     return if (single != null) {
-        stringResource(R.string.clone_progress, single.label, request.route.from, request.route.to)
+        stringResource(R.string.clone_progress, single.qualifiedLabel, request.route.from, request.route.to)
     } else {
         stringResource(R.string.clone_batch_progress, request.items.size, request.route.from, request.route.to)
     }
@@ -251,9 +260,18 @@ private fun skippedMessage(skipped: Map<String, CloneBatch.Skip>): String = buil
 
 @Composable
 private fun reportMessage(report: CloneBatch.Report): String = buildList {
+    if (report.complete && report.items.size == 1) {
+        val app = report.items.values.single()
+        val message = when (app.preview.operation) {
+            CloneAppAction.Operation.INSTALL -> R.string.clone_installed
+            CloneAppAction.Operation.REPLACE -> R.string.clone_replaced
+        }
+        add(stringResource(message, app.label, report.route.to, report.route.from))
+        return@buildList
+    }
     add("${report.route.from} → ${report.route.to}")
     for ((pkg, outcome) in report.outcomes) {
-        add(outcomeMessage(pkg, outcome))
+        add(outcomeMessage(report.items.getValue(pkg), outcome))
     }
     val reason = when (report.problem) {
         CloneBatch.Problem.ROUTE -> stringResource(R.string.clone_route_changed)
@@ -274,11 +292,14 @@ private fun reportMessage(report: CloneBatch.Report): String = buildList {
 }.joinToString("\n\n")
 
 @Composable
-private fun outcomeMessage(pkg: String, outcome: Outcome): String = buildList {
+private fun outcomeMessage(app: Item, outcome: Outcome): String = buildList {
     when (outcome) {
         is Outcome.Committed -> {
-            val label = if (outcome.cleanup.isEmpty()) R.string.clone_committed else R.string.clone_cleanup_warning
-            add(stringResource(label, pkg))
+            val message = when (app.preview.operation) {
+                CloneAppAction.Operation.INSTALL -> R.string.clone_installed_short
+                CloneAppAction.Operation.REPLACE -> R.string.clone_replaced_short
+            }
+            add(stringResource(message, app.qualifiedLabel))
             if (outcome.cleanup.isNotEmpty()) {
                 add(stringResource(R.string.clone_cleanup_paths))
                 addAll(outcome.cleanup)
@@ -286,10 +307,10 @@ private fun outcomeMessage(pkg: String, outcome: Outcome): String = buildList {
         }
         is Outcome.Failed -> {
             val detail = outcome.detail ?: stringResource(R.string.clone_error)
-            add(stringResource(R.string.clone_failed_app, pkg, detail))
+            add(stringResource(R.string.clone_failed_app, app.qualifiedLabel, detail))
         }
         is Outcome.RecoveryRequired -> {
-            add(stringResource(R.string.clone_recovery_required, pkg))
+            add(stringResource(R.string.clone_recovery_required, app.qualifiedLabel))
             addAll(outcome.paths)
             outcome.detail?.let { add(it) }
         }
@@ -302,7 +323,7 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
     val title = if (single != null) stringResource(R.string.clone_to_profile)
     else stringResource(R.string.clone_batch_title, state.items.size)
     val intro = if (single != null) {
-        stringResource(R.string.clone_confirm, single.label, state.route.from, state.route.to)
+        stringResource(R.string.clone_confirm, single.qualifiedLabel, state.route.from, state.route.to)
     } else {
         stringResource(R.string.clone_batch_confirm, state.route.from, state.route.to)
     }
@@ -324,7 +345,7 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                 if (state.items.size > 1) {
                     state.items.forEach { item ->
                         Text(
-                            "• ${item.label} — ${operationLabel(item.preview)}",
+                            "• ${item.qualifiedLabel} — ${operationLabel(item.preview)}",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -346,7 +367,7 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
 
                 // "Are you sure?" for anything that replaces destination data.
                 if (state.plan.overwrites.isNotEmpty()) {
-                    val names = state.items.filter { it.pkg in state.plan.overwrites }.joinToString(", ") { it.label }
+                    val names = state.items.filter { it.pkg in state.plan.overwrites }.joinToString(", ") { it.qualifiedLabel }
                     Text(
                         stringResource(R.string.clone_batch_overwrite_warning, names, state.route.to),
                         color = MaterialTheme.colorScheme.error,

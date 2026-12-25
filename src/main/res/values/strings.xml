@@ -432,7 +432,10 @@
     <string name="clone_install_notice">Neo Backup will install the app in %1$s using the APK already on this device. No download is needed.</string>
     <string name="clone_replace_notice">The destination has the app or leftover app data. Its data will be replaced, not merged. Back it up first.</string>
     <string name="clone_progress">Cloning %1$s from %2$s to %3$s…</string>
-    <string name="clone_success">Cloned %1$s from %2$s to %3$s.</string>
+    <string name="clone_complete">Clone complete</string>
+    <string name="clone_results">Clone results</string>
+    <string name="clone_installed">Installed %1$s in %2$s.\n\nCopied and verified the app data from %3$s.</string>
+    <string name="clone_replaced">Replaced the data for %1$s in %2$s with a verified copy from %3$s.</string>
     <string name="clone_error">Cloning failed.</string>
     <string name="clone_confirm_warning">Both copies will be stopped. Internal data, device-protected data, external data, OBB files and media are replaced at the destination, not merged. You may need to sign in again.</string>
     <string name="clone_install_short">install</string>
@@ -444,9 +447,9 @@
     <string name="clone_batch_unavailable">Skipped (unavailable in the source profile): %1$s</string>
     <string name="clone_batch_ineligible">Skipped (not eligible for cloning): %1$s</string>
     <string name="clone_no_backup_notice">Neo Backup deletes the previous data after verifying the clone. Back up anything you want to keep first.</string>
-    <string name="clone_committed">Committed: %1$s</string>
-    <string name="clone_cleanup_warning">Committed with a cleanup warning: %1$s</string>
-    <string name="clone_cleanup_paths">Cleanup incomplete at:</string>
+    <string name="clone_installed_short">%1$s — installed, data copied and verified</string>
+    <string name="clone_replaced_short">%1$s — data replaced and verified</string>
+    <string name="clone_cleanup_paths">Warning: Neo Backup could not remove these temporary files:</string>
     <string name="clone_recovery_required">Manual recovery required: %1$s\nThe destination may have changed. Check it before retrying. Do not delete recovery files.</string>
     <string name="clone_failed_app">Failed: %1$s — %2$s</string>
     <string name="clone_unattempted">Not attempted: %1$s</string>
@@ -466,7 +469,7 @@
         <item quantity="other">Clone %1$d apps</item>
     </plurals>
     <string name="clone_batch_progress">Cloning %1$d apps from %2$s to %3$s…</string>
-    <string name="clone_batch_success">Cloned %1$d apps from %2$s to %3$s.</string>
+    <string name="clone_batch_success">%1$d apps cloned</string>
     <string name="backup_revisions_limit">Backups limit: %d</string>
     <string name="clear_text">Clear text</string>
     <string name="filters_installed">Installation</string>

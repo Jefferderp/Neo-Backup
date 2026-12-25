@@ -39,6 +39,35 @@ class CloneBatchTest {
     }
 
     @Test
+    fun `clean results retain the app name and the operation that actually ran`() {
+        for (operation in Operation.entries) {
+            val app = items.first().copy(label = "Notes", preview = Preview(operation, null))
+            val request = review.copy(items = listOf(app), skipped = emptyMap(), overwriteAccepted = true)
+            val report = execute(request)
+            assertTrue(report.complete)
+            assertEquals(app, report.items.getValue("a"))
+            assertEquals("Notes (a)", app.qualifiedLabel)
+        }
+        val batch = execute(review.copy(skipped = emptyMap()))
+        assertTrue(batch.complete)
+        assertEquals(items, batch.items.values.toList())
+        assertEquals("a", batch.items.getValue("a").qualifiedLabel)
+    }
+
+    @Test
+    fun `a skip warning failure or recovery never gets the clean success heading`() {
+        val all = review.copy(skipped = emptyMap())
+        assertEquals(false, execute().complete)
+        assertEquals(false, execute(all, current = null).complete)
+        for (other in listOf(Outcome.Committed(listOf("/data/work")), Outcome.Failed("error"),
+            Outcome.RecoveryRequired(listOf("/data/work"), null))) {
+            val report = execute(all) { if (it.pkg == "b") other else Outcome.Committed() }
+            assertEquals(false, report.complete)
+            assertEquals(other, report.outcomes["b"])
+        }
+    }
+
+    @Test
     fun `missing size estimate never blocks an install batch`() {
         val request = review.copy(items = items.map { it.copy(preview = it.preview.copy(copyKiB = null)) })
         assertNull(request.plan.required)
