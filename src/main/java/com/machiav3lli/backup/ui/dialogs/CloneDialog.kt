@@ -80,6 +80,8 @@ internal sealed interface CloneState {
         val overwriteAccepted: Boolean = false,
     ) : CloneState {
         val plan = CloneBatchPlanner.plan(items.associate { it.pkg to it.preview })
+
+        fun stopPeers(item: Item) = items.filter { it.appId == item.appId && it.pkg != item.pkg }.map { it.pkg }
     }
 
     class Running(val request: Review) : CloneState
@@ -157,7 +159,7 @@ internal class CloneViewModel : ViewModel() {
                 currentRoute = { pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles()) },
                 sourceApps = { CloneAppAction.sourceApps(route.ids.source) },
                 preview = { CloneAppAction.preview(it.pkg, route, it.appId, estimate = false) },
-                transfer = { CloneAppAction.run(it.pkg, route, it.appId, it.preview.operation) },
+                transfer = { CloneAppAction.run(it, route, request.stopPeers(it)) },
             )
         }
     }

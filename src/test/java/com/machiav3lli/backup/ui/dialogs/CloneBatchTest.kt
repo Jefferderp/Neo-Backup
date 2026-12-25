@@ -23,6 +23,18 @@ class CloneBatchTest {
     private val skipped = mapOf("missing" to CloneBatch.Skip.UNAVAILABLE)
     private val review = CloneState.Review(route, items, skipped)
 
+    @Test
+    fun `stop peers are restricted to confirmed packages with the same app ID`() {
+        val suite = listOf("com.termux", "com.termux.widget", "com.termux.tasker", "com.termux.boot", "com.termux.api")
+            .map { items.first().copy(pkg = it) }
+        val request = review.copy(items = suite + items.last())
+        for (item in suite) {
+            assertEquals(suite.map { it.pkg } - item.pkg, request.stopPeers(item))
+        }
+        assertTrue(request.stopPeers(items.last()).isEmpty())
+        assertTrue(request.copy(items = suite.take(1)).stopPeers(suite.first()).isEmpty())
+    }
+
     private fun execute(
         request: CloneState.Review = review,
         current: CloneProfiles.Resolved? = route,

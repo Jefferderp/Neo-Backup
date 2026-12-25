@@ -157,8 +157,8 @@ object CloneAppAction {
         return Outcome.RecoveryRequired(if (uncertain) (pending + paths).toList() else paths, detail)
     }
 
-    suspend fun run(pkg: String, route: CloneProfiles.Resolved, appId: Int, confirmed: Operation): Outcome {
-        val result = invokeScript(pkg, route, appId, confirmed.argument)
+    suspend fun run(item: Item, route: CloneProfiles.Resolved, stopPeers: List<String>): Outcome {
+        val result = invokeScript(item.pkg, route, item.appId, item.preview.operation.argument, stopPeers)
         return parseOutcome(result.code, result.out, result.err)
     }
 
@@ -167,6 +167,7 @@ object CloneAppAction {
         route: CloneProfiles.Resolved,
         expectedAppId: Int,
         mode: String,
+        stopPeers: List<String> = emptyList(),
     ): Shell.Result = withContext(Dispatchers.IO) {
         cloneLock.withLock {
             require(route.ids.resolve(profiles()) == route) { "Clone profiles changed" }
@@ -178,7 +179,8 @@ object CloneAppAction {
                 "Clone script not available"
             }
             val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
-            val command = "sh ${quote(script)} --v5 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
+            val command = "sh ${quote(script)} --v6 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}" +
+                stopPeers.joinToString("") { " ${quote(it)}" }
             runAsRoot(command, throwFail = false)
         }
     }

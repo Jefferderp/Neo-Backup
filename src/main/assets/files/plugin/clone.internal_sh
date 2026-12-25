@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" = 8 ] && [ "$1" = --v5 ] || exit 2
+[ "$#" -ge 8 ] && [ "$1" = --v6 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -12,10 +12,13 @@ pkg=$3
 source_id=$4
 target_id=$5
 app_id=$6
+shift 7
 base=/data
 
 fail() { echo "$*" >&2; exit 1; }
-case "$pkg" in ''|.*|*[!a-zA-Z0-9_.]*) fail 'Invalid package' ;; esac
+for package in "$pkg" "$@"; do
+    case "$package" in ''|.*|*[!a-zA-Z0-9_.]*) fail 'Invalid package' ;; esac
+done
 for n in "$source_id" "$target_id" "$app_id"; do
     case "$n" in ''|*[!0-9]*|0?*) fail 'Invalid ID' ;; esac
 done
@@ -201,20 +204,39 @@ scan_processes() {
     pids=$("$box" ls -1 "$proc_root") || fail 'Cannot enumerate processes'
     seen_init=false
     running=
+    source_busy=false
+    target_busy=false
     missing_pids=
     for pid in $pids; do
         case "$pid" in ''|*[!0-9]*) continue ;; esac
         record=false
+        proc_name=unknown
+        proc_state=
+        side=
         while read -r key real effective saved fs extra; do
-            [ "$key" = Uid: ] || continue
+            case "$key" in
+                Name:)
+                    # Display only a short kernel name, never arguments. Not an identity check.
+                    case "$real" in ''|*[!a-zA-Z0-9_.:-]*) ;; *) proc_name=$real ;; esac
+                    continue ;;
+                State:) proc_state=$real; continue ;;
+                Threads:)
+                    # A zombie leader may still have live workers. Only ignore an
+                    # exited task if the kernel confirms a single remaining thread.
+                    if $record && [ "$proc_state" = Z ] && [ "$real" = 1 ] &&
+                        [ -z "$effective$saved$fs$extra" ]; then side=; fi
+                    break ;;
+                Uid:) ;;
+                *) continue ;;
+            esac
             [ -z "$extra" ] || fail 'Invalid process UID record'
             for id in "$real" "$effective" "$saved" "$fs"; do
                 case "$id" in ''|*[!0-9]*) fail 'Invalid process UID record' ;; esac
-                if [ "$id" = "$target_uid" ]; then running=Destination; fi
-                if [ "$id" = "$source_uid" ]; then running=Source; fi
+                if [ "$id" = "$target_uid" ]; then side=Destination; matched_uid=$id; fi
+                if [ "$id" = "$source_uid" ]; then side=Source; matched_uid=$id; fi
             done
             record=true
-            break
+            if [ -z "$side" ] || [ "$proc_state" != Z ]; then break; fi
         done 2>/dev/null < "$proc_root/$pid/status" || :
         if ! $record; then
             # A process (often ls itself) may have exited since enumeration.
@@ -222,6 +244,10 @@ scan_processes() {
             continue
         fi
         if [ "$pid" = 1 ]; then seen_init=true; fi
+        if [ -n "$side" ]; then
+            if [ "$side" = Source ]; then source_busy=true; else target_busy=true; fi
+            running="$side app UID $matched_uid is still running a process: $proc_name (PID $pid). A plugin or background command may share this UID."
+        fi
     done
     $seen_init || fail 'Cannot verify process list'
     if [ -n "$missing_pids" ]; then
@@ -235,22 +261,43 @@ scan_processes() {
         done
     fi
 }
+# A plugin can write the same data even after force-stopping the main package.
+# Only stop other confirmed batch members, and only where installed under the
+# exact same UID. Never send signals by UID, PID or process name.
+stop_peers() {
+    profile=$1
+    expected_uid=$2
+    shift 2
+    packages=$(pm list packages -U --user "$profile") || fail "Cannot verify apps in profile $profile"
+    nl='
+'
+    for peer in "$@"; do
+        case "$nl$packages$nl" in
+            *"${nl}package:$peer uid:$expected_uid$nl"*)
+                am force-stop --user "$profile" "$peer" || fail "Cannot stop $peer in profile $profile" ;;
+        esac
+    done
+}
 stop_and_verify() {
     am force-stop --user "$target_id" "$pkg" || fail 'Cannot stop destination app'
     tries=0
     while :; do
         scan_processes
         if [ -z "$running" ]; then return 0; fi
+        if [ "$tries" = 0 ] && [ "$#" -gt 0 ]; then
+            if $source_busy; then stop_peers "$source_id" "$source_uid" "$@"; fi
+            if $target_busy; then stop_peers "$target_id" "$target_uid" "$@"; fi
+        fi
         tries=$((tries + 1))
-        [ "$tries" -lt 10 ] || fail "$running app is still running. Close it and retry."
+        [ "$tries" -lt 10 ] || fail "$running Stop it and retry."
         "$box" sleep 1
     done
 }
 am force-stop --user "$source_id" "$pkg" || fail 'Cannot stop source app'
-stop_and_verify
+stop_and_verify "$@"
 inspect_source
 scan_processes
-[ -z "$running" ] || fail "$running app restarted before staging"
+[ -z "$running" ] || fail "Before staging: $running"
 
 # Remember identities in the shell, independent of writable filesystem state.
 # Keys are device:inode. Package roots have no spaces or colons in their paths.
@@ -565,7 +612,7 @@ verify_source() {
 verify_source
 # No data is replaced until every copy, permission change and relabel succeeds.
 verify_endpoints
-stop_and_verify
+stop_and_verify "$@"
 for snapshot in $roots; do
     dir=${snapshot%%:*}
     current=$(directory_id "$dir")
@@ -633,7 +680,7 @@ for dir in $absent_roots; do verify_absent "$dir"; done
 # Hashing large trees takes time. Recheck both profiles and all splits before commit.
 verify_endpoints
 scan_processes
-[ -z "$running" ] || fail "$running app restarted during publication"
+[ -z "$running" ] || fail "During publication: $running"
 trap '' HUP INT TERM
 committed=true
 echo NB_COMMITTED

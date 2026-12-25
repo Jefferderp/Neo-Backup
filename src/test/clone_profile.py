@@ -30,6 +30,14 @@ class CloneTest(unittest.TestCase):
         self.mock('pm', '''
 case "$1" in
   list)
+    if [ "$3" = -U ]; then
+      echo "package:org.example.app uid:$((100000 * $5 + 10123))"
+      echo "package:org.example.api uid:$((100000 * $5 + 10123))"
+      echo "package:org.example.api.debug uid:$((100000 * $5 + 10123))"
+      echo "package:org.example.changed uid:$((100000 * $5 + 10456))"
+      if [ -n "$PEER_PM_FAIL" ]; then exit 1; fi
+      exit 0
+    fi
     if [ -n "$LIST_FAILED" ]; then exit 1; fi
     echo package:org.example.app.debug
     if [ "$4" != "${MISSING_USER:-10}" ] || [ -e installed ] || [ -n "$PATH_FAILED" ]; then
@@ -50,7 +58,10 @@ esac''')
 case "$1" in
   get-started-user-state) echo "${STATE:-RUNNING_UNLOCKED}"
       if [ -n "$STATE_ERROR" ]; then exit 1; fi ;;
-  force-stop) true ;;
+  force-stop)
+    if [ "$4" = org.example.api ] && [ "$3" = "$ACTIVE_PLUGIN_USER" ]; then
+      rm -rf proc/424242
+    fi ;;
   *) exit 1 ;;
 esac''')
         self.mock('ls', 'echo "u:object_r:app_data_file:s0:c123,c456 $2"')
@@ -211,7 +222,7 @@ exec "$@"''')
             if tree != PATHS[0]:  # CE may contain the concurrent writer's collision.
                 self.assertFalse((dst / '.hidden file').exists())
 
-    def clone(self, target='10', source='0', mode=None, **env):
+    def clone(self, target='10', source='0', mode=None, peers=(), **env):
         self.assertTrue(SCRIPT.exists(), 'Missing clone entry point')
         # Only the sandbox copy may use an alternate data root.
         script = SCRIPT.read_text().replace('base=/data\n', 'base=$PWD/data\n')
@@ -230,7 +241,7 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v5', 'box', mode, PKG, source, target, '10123', 'box'],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v6', 'box', mode, PKG, source, target, '10123', 'box', *peers],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                        NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
@@ -559,13 +570,60 @@ static void swap_before_action(const char *name) {
         self.assertNotEqual(self.clone().returncode, 0)
         self.assertNotIn('box cp', (self.root / 'calls').read_text())
 
+    def test_single_thread_zombie_is_not_a_writer(self):
+        (self.root / 'installed').touch()
+        for pid, uid in [(401, 10123), (402, 1010123)]:
+            task = self.root / f'proc/{pid}'
+            task.mkdir()
+            (task / 'status').write_text(f'Name:\tbash\nState:\tZ (zombie)\n'
+                f'Uid:\t{uid} {uid} {uid} {uid}\nGid:\t0 0 0 0\nThreads:\t1\n')
+        result = self.clone()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_exited_leader_with_possible_workers_is_not_safe(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        for thread_line in ('Threads: 2', '', 'Threads: invalid'):
+            (self.root / 'proc/424242/status').write_text(
+                'Name:\tworker\nState:\tZ (zombie)\nUid:\t10123 10123 10123 10123\n' + thread_line + '\n')
+            result = self.clone()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('PID 424242', result.stderr)
+        self.assertNotIn('box cp', (self.root / 'calls').read_text())
+
     def test_source_must_also_be_stopped(self):
         (self.root / 'installed').touch()
         self.fake_proc('10123')
         result = self.clone()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Source app', result.stderr)
+        self.assertIn('UID 10123', result.stderr)
+        self.assertIn('fakeapp (PID 424242)', result.stderr)
         self.assertNotIn('box cp', (self.root / 'calls').read_text())
+
+    def test_stop_confirmed_uid_peers_before_copy(self):
+        (self.root / 'installed').touch()
+        for profile in (0, 10):
+            self.fake_proc(profile * 100000 + 10123)
+            result = self.clone(peers=['org.example.api', 'org.example.changed', 'org.example.ap'],
+                                ACTIVE_PLUGIN_USER=profile)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (self.root / 'calls').read_text()
+            self.assertLess(calls.index(f'am force-stop --user {profile} org.example.api\n'), calls.index('box cp'))
+            self.assertNotIn(f'am force-stop --user {profile} org.example.changed', calls)
+            self.assertNotIn(f'am force-stop --user {profile} org.example.ap\n', calls)
+            self.assertNotIn('org.example.api.debug', calls)
+            (self.root / 'calls').unlink()
+
+    def test_unconfirmed_or_unverified_peer_is_not_stopped(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        for peers in ([], ['org.example.api']):
+            result = self.clone(peers=peers, ACTIVE_PLUGIN_USER=0, PEER_PM_FAIL=1)
+            self.assertNotEqual(result.returncode, 0)
+            calls = (self.root / 'calls').read_text()
+            self.assertNotIn('am force-stop --user 0 org.example.api', calls)
+            self.assertNotIn('box cp', calls)
 
     def test_concurrent_install_between_package_checks_aborts(self):
         self.fresh()
