@@ -32,8 +32,8 @@ case "$1" in
   list)
     if [ "$3" = -U ]; then
       echo "package:org.example.app uid:$((100000 * $5 + 10123))"
-      echo "package:org.example.api uid:$((100000 * $5 + 10123))"
-      echo "package:org.example.api.debug uid:$((100000 * $5 + 10123))"
+      printf 'package:org.example.api%suid:%s\\n' "${PEER_SEP:- }" "$((100000 * $5 + 10123))"
+      if [ -z "$FULL_GROUP" ]; then echo "package:org.example.api.debug uid:$((100000 * $5 + 10123))"; fi
       echo "package:org.example.changed uid:$((100000 * $5 + 10456))"
       if [ -n "$PEER_PM_FAIL" ]; then exit 1; fi
       exit 0
@@ -60,6 +60,8 @@ case "$1" in
       if [ -n "$STATE_ERROR" ]; then exit 1; fi ;;
   force-stop)
     if [ "$4" = org.example.api ] && [ "$3" = "$ACTIVE_PLUGIN_USER" ]; then
+      if [ -n "$IGNORE_FIRST" ] && [ ! -e first_stop ]; then touch first_stop; exit 0; fi
+      if [ -n "$SURVIVOR" ]; then exit 0; fi
       rm -rf proc/424242
     fi ;;
   *) exit 1 ;;
@@ -154,6 +156,11 @@ exec /bin/mkdir "$@"''')
           mv "$2" "$2.original" && cp -a "$2.original" "$2" && touch injected
       fi
       exec "$NATIVE" "$@" ;;
+  stop-peer)
+      # Never pass synthetic PIDs to a real signal syscall.
+      if [ "$SURVIVOR" = stop ] && [ "$2" = 424242 ] && [ "$3" = "$PLUGIN_UID" ] &&
+         [ "$4" = "${SURVIVOR_PACKAGE:-org.example.api}" ]; then rm -rf proc/424242; exit 0; fi
+      exit 1 ;;
   digest) exec "$NATIVE" "$@" ;;
   rm) if [ -n "$CLEANUP_ERROR" ]; then touch injected; exit 1; fi
       if [ -n "$LATE_CLEANUP" ] && [ ! -f injected ]; then
@@ -241,7 +248,7 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v6', 'box', mode, PKG, source, target, '10123', 'box', *peers],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v7', 'box', mode, PKG, source, target, '10123', 'box', *peers],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                        NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
@@ -471,7 +478,8 @@ static void swap_before_action(const char *name) {
         source = (SCRIPT.parents[3] / 'c/clone.c').read_text()
         self.helper += '-swap'
         subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', self.helper],
-                       input=source.replace('static void prune(', hook + 'static void prune('),
+                       input=source.replace('static void prune(', hook + 'static void prune(')
+                                   .replace('static int digest(', '#undef syscall\n#undef unlinkat\nstatic int digest('),
                        text=True, check=True)
         result = self.clone(VICTIM=f'/proc/{os.getpid()}/fd/{fd}/victim')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -614,6 +622,84 @@ static void swap_before_action(const char *name) {
             self.assertNotIn(f'am force-stop --user {profile} org.example.ap\n', calls)
             self.assertNotIn('org.example.api.debug', calls)
             (self.root / 'calls').unlink()
+
+    def test_native_stop_only_exact_peer_process_and_profile(self):
+        if os.getuid() != 0:
+            self.skipTest('Needs disposable Android-range user IDs')
+        with subprocess.Popen(['com.termux.api', '30'], executable='/bin/sleep',
+                              user=10642, group=10642, extra_groups=[]) as child:
+            try:
+                def stop(uid, name):
+                    return subprocess.run([self.helper, 'stop-peer', str(child.pid), str(uid), name]).returncode
+
+                for uid, name in ((1010642, 'com.termux.api'), (10642, 'com.termux'),
+                                  (10642, 'com.termux.api.debug'), (0, 'com.termux.api')):
+                    self.assertNotEqual(stop(uid, name), 0)
+                    self.assertIsNone(child.poll())
+                self.assertEqual(stop(10642, 'com.termux.api'), 0)
+                self.assertLess(child.wait(timeout=2), 0)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+
+    def test_retry_live_peer_when_first_stop_does_not_work(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        result = self.clone(peers=['org.example.api'], ACTIVE_PLUGIN_USER=0, IGNORE_FIRST=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text().split('box cp')[0]
+        self.assertGreaterEqual(calls.count('am force-stop --user 0 org.example.api\n'), 2)
+        self.assertNotIn('box stop-peer', calls)
+
+    def test_peer_spacing_matches_app_inventory(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        result = self.clone(peers=['org.example.api'], ACTIVE_PLUGIN_USER=0, PEER_SEP='  \t')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_persistent_peer_in_fully_selected_uid_group(self):
+        (self.root / 'installed').touch()
+        for profile in (0, 10):
+            uid = profile * 100000 + 10123
+            self.fake_proc(uid)
+            result = self.clone(peers=['org.example.api'], ACTIVE_PLUGIN_USER=profile,
+                                SURVIVOR='stop', FULL_GROUP=1, PLUGIN_UID=uid)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (self.root / 'calls').read_text().split('box cp')[0]
+            before = calls.split(f'box stop-peer 424242 {uid} org.example.api\n')
+            self.assertEqual(len(before), 2)
+            self.assertGreaterEqual(before[0].count(f'am force-stop --user {profile} org.example.api\n'), 2)
+            self.assertIn('box ls -1', before[1])
+            (self.root / 'calls').unlink()
+
+    def test_persistent_plugin_when_it_is_the_current_batch_item(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        result = self.clone(peers=['org.example.api'], FULL_GROUP=1, SURVIVOR='stop',
+                            SURVIVOR_PACKAGE=PKG, PLUGIN_UID=10123)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text().split('box cp')[0]
+        self.assertIn(f'box stop-peer 424242 10123 {PKG}\n', calls)
+
+    def test_unselected_uid_sibling_prevents_native_stop(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        result = self.clone(peers=['org.example.api'], ACTIVE_PLUGIN_USER=0, SURVIVOR='stop', PLUGIN_UID=10123)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('org.example.api.debug', result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertNotIn('box stop-peer', calls)
+        self.assertNotIn('box cp', calls)
+
+    def test_peer_stop_refused_must_not_bypass_scan(self):
+        (self.root / 'installed').touch()
+        self.fake_proc(10123)
+        result = self.clone(peers=['org.example.api'], ACTIVE_PLUGIN_USER=0, SURVIVOR='deny', FULL_GROUP=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('PID 424242', result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertIn('box stop-peer', calls)
+        self.assertNotIn('box cp', calls)
 
     def test_unconfirmed_or_unverified_peer_is_not_stopped(self):
         (self.root / 'installed').touch()

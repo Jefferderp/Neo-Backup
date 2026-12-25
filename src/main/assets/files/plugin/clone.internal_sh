@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" -ge 8 ] && [ "$1" = --v6 ] || exit 2
+[ "$#" -ge 8 ] && [ "$1" = --v7 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -204,8 +204,8 @@ scan_processes() {
     pids=$("$box" ls -1 "$proc_root") || fail 'Cannot enumerate processes'
     seen_init=false
     running=
-    source_busy=false
-    target_busy=false
+    source_pids=
+    target_pids=
     missing_pids=
     for pid in $pids; do
         case "$pid" in ''|*[!0-9]*) continue ;; esac
@@ -245,7 +245,7 @@ scan_processes() {
         fi
         if [ "$pid" = 1 ]; then seen_init=true; fi
         if [ -n "$side" ]; then
-            if [ "$side" = Source ]; then source_busy=true; else target_busy=true; fi
+            if [ "$side" = Source ]; then source_pids="$source_pids $pid"; else target_pids="$target_pids $pid"; fi
             running="$side app UID $matched_uid is still running a process: $proc_name (PID $pid). A plugin or background command may share this UID."
         fi
     done
@@ -262,34 +262,82 @@ scan_processes() {
     fi
 }
 # A plugin can write the same data even after force-stopping the main package.
-# Only stop other confirmed batch members, and only where installed under the
-# exact same UID. Never send signals by UID, PID or process name.
+# Read fields like the Kotlin inventory, not a literal single-space substring.
+# Only stop selected packages with an exact current per-profile UID match.
 stop_peers() {
     profile=$1
     expected_uid=$2
-    shift 2
+    survivors=$3
+    shift 3
+    [ -n "$survivors" ] || return 0
     packages=$(pm list packages -U --user "$profile") || fail "Cannot verify apps in profile $profile"
-    nl='
-'
-    for peer in "$@"; do
-        case "$nl$packages$nl" in
-            *"${nl}package:$peer uid:$expected_uid$nl"*)
-                am force-stop --user "$profile" "$peer" || fail "Cannot stop $peer in profile $profile" ;;
+    verified=
+    complete=true
+    present=false
+    omitted=
+    while read -r name identity rest; do
+        case "$name" in package:?*) ;; *) complete=false; continue ;; esac
+        case "${identity#uid:}" in ''|*[!0-9]*|0?*) complete=false; continue ;; esac
+        if [ -n "$rest" ] || [ "$identity" = "${identity#uid:}" ]; then complete=false; continue; fi
+        [ "$identity" = "uid:$expected_uid" ] || continue
+        if [ "$name" = "package:$pkg" ]; then present=true; continue; fi
+        selected=false
+        for peer in "$@"; do
+            if [ "$name" = "package:$peer" ]; then
+                verified="$verified $peer"
+                selected=true
+                break
+            fi
+        done
+        if ! $selected; then complete=false; omitted=${name#package:}; fi
+    done <<EOF
+$packages
+EOF
+    $present || fail "Cannot verify $pkg in profile $profile"
+    if [ "$tries" = 5 ]; then
+        if [ -n "$omitted" ]; then
+            stop_note="$stop_note $omitted also shares UID $expected_uid but was not selected."
+        elif ! $complete; then
+            stop_note="$stop_note Could not verify all packages sharing UID $expected_uid."
+        fi
+    fi
+    [ -n "$verified" ] || return 0
+    for peer in $verified "$pkg"; do
+        stop_key="$profile:$peer"
+        case "$tries" in
+            0|2)
+                am force-stop --user "$profile" "$peer" || fail "Cannot stop $peer in profile $profile"
+                stopped="$stopped $tries:$stop_key" ;;
+            5)
+                # An orphan may survive Activity Manager. Require both previous
+                # stops and the whole installed UID group in the approved batch.
+                $complete || continue
+                case " $stopped " in *" 0:$stop_key "*) ;; *) continue ;; esac
+                case " $stopped " in *" 2:$stop_key "*) ;; *) continue ;; esac
+                for candidate in $survivors; do
+                    # Only a subsequent full scan establishes quiescence.
+                    "$helper" stop-peer "$candidate" "$expected_uid" "$peer" || :
+                done ;;
         esac
     done
 }
 stop_and_verify() {
     am force-stop --user "$target_id" "$pkg" || fail 'Cannot stop destination app'
     tries=0
+    stopped=
+    stop_note=
     while :; do
         scan_processes
         if [ -z "$running" ]; then return 0; fi
-        if [ "$tries" = 0 ] && [ "$#" -gt 0 ]; then
-            if $source_busy; then stop_peers "$source_id" "$source_uid" "$@"; fi
-            if $target_busy; then stop_peers "$target_id" "$target_uid" "$@"; fi
+        if [ "$#" -gt 0 ]; then
+            case "$tries" in
+                0|2|5)
+                    stop_peers "$source_id" "$source_uid" "$source_pids" "$@"
+                    stop_peers "$target_id" "$target_uid" "$target_pids" "$@" ;;
+            esac
         fi
         tries=$((tries + 1))
-        [ "$tries" -lt 10 ] || fail "$running Stop it and retry."
+        [ "$tries" -lt 10 ] || fail "$running$stop_note Close the process in its profile and retry."
         "$box" sleep 1
     done
 }

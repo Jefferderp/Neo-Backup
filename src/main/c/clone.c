@@ -5,6 +5,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -271,7 +273,46 @@ static int digest(int fd, const char *box, struct entry *plan, const char *expec
     return 0;
 }
 
+// Last resort for a selected peer whose entire shared UID was selected. Pin
+// before checking /proc: a recycled numeric PID must never receive the signal.
+// The process label is an additional restriction, NOT proof of package identity.
+static int stop_peer(const char *pid_text, const char *uid_text, const char *peer) {
+#if defined(__NR_pidfd_open) && defined(__NR_pidfd_send_signal)
+    char *end;
+    errno = 0;
+    long pid = strtol(pid_text, &end, 10);
+    if (errno || *end || pid <= 1 || pid > INT_MAX) return 1;
+    long uid = strtol(uid_text, &end, 10);
+    if (errno || *end || uid > INT_MAX || uid % 100000 < 10000 || uid % 100000 > 19999) return 1;
+    size_t len = strlen(peer);
+    if (!len || len > 255) return 1;
+    int fd = syscall(__NR_pidfd_open, (int)pid, 0);
+    if (fd < 0) return 1;
+    char path[64], cmd[256], line[512];
+    snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0 || read(file, cmd, len + 1) != (ssize_t)len + 1 || memcmp(cmd, peer, len + 1)) return 1;
+    close(file);
+    snprintf(path, sizeof(path), "/proc/%ld/status", pid);
+    FILE *status = fopen(path, "r");
+    if (!status) return 1;
+    while (fgets(line, sizeof(line), status)) {
+        if (strncmp(line, "Uid:", 4)) continue;
+        unsigned r, e, s, fs;
+        char extra;
+        if (sscanf(line + 4, "%u%u%u%u %c", &r, &e, &s, &fs, &extra) != 4 ||
+            r != (unsigned)uid || e != r || s != r || fs != r) return 1;
+        return syscall(__NR_pidfd_send_signal, fd, SIGKILL, NULL, 0) == 0 ? 0 : 1;
+    }
+#else
+    (void)pid_text; (void)uid_text; (void)peer;
+#endif
+    // No fallback to kill(pid) on older kernels, permission errors or ambiguity.
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "stop-peer")) return stop_peer(argv[2], argv[3], argv[4]);
     if (argc == 6 && !strcmp(argv[1], "move")) return move(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && !strcmp(argv[1], "digest"))
         return digest(open_dir(AT_FDCWD, argv[2]), argv[3], NULL, NULL);

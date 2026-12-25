@@ -179,7 +179,7 @@ object CloneAppAction {
                 "Clone script not available"
             }
             val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
-            val command = "sh ${quote(script)} --v6 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}" +
+            val command = "sh ${quote(script)} --v7 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}" +
                 stopPeers.joinToString("") { " ${quote(it)}" }
             runAsRoot(command, throwFail = false)
         }
