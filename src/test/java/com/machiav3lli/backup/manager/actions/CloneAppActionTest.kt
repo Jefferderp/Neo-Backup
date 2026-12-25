@@ -106,38 +106,14 @@ class CloneAppActionTest {
     }
 
     @Test
-    fun `only successful unambiguous KiB df for data supplies free bytes`() {
-        val header = "Filesystem 1024-blocks Used Available Capacity Mounted on"
-        val row = "/dev/block/dm-1   2000  1500  500  75%  /data"
-        fun parse(vararg lines: String) = CloneAppAction.parseFreeBytes(true, lines.toList())
-        assertEquals(500L * 1024, parse(header, row))
-        assertEquals(0L, parse(header, row.replace(" 500 ", " 0 ")))
-        assertNull(CloneAppAction.parseFreeBytes(false, listOf(header, row)))
-        assertNull(parse())
-        assertNull(parse(header))
-        assertNull(parse(header, row, row))
-        assertNull(parse(header.replace("1024", "512"), row))
-        for (bad in listOf("a b c 42", row.replace("/data", "/cache"), "$row extra",
-            row.replace("75%", "?"), row.replace("1500", "oops"), row.replace("2000", "10"))) {
-            assertNull(parse(header, bad), bad)
-        }
-        for (value in listOf("", "-1", "+1", "0.5", "abc", "9007199254740992", "999999999999999999999")) {
-            assertNull(parse(header, "/dev/test 9999999999999999 0 $value 0% /data"), value)
-        }
-    }
-
-    @Test
-    fun `df accepts only canonical bounded quantities and a consistent nonzero total`() {
-        fun parse(fields: String) = CloneAppAction.parseFreeBytes(true, listOf(
-            "Filesystem 1K-blocks Used Available Use% Mounted on", "/dev/block/dm-1 $fields /data",
-        ))
-        assertEquals(9_007_199_254_740_991L * 1024, parse("9007199254740991 0 9007199254740991 0%"))
-        assertEquals(0L, parse("9999999999999999 9999999999999999 0 100%"))
-        for (bad in listOf(
-            "0 0 0 0%", "01 0 1 0%", "1 00 1 0%", "1 1 00 100%", "1 0 1 00%", "1 1 0 101%",
-            "10000000000000000 0 1 0%", "9999999999999999 0 9007199254740992 0%",
-            "9999999999999999 9999999999999999 1 100%", "5 4 2 80%",
-        )) assertNull(parse(bad), bad)
+    fun `missing estimate does not change the verified operation`() {
+        val install = checkNotNull(CloneAppAction.parsePreview(listOf("install -")))
+        assertFalse(install.overwrites)
+        assertNull(install.copyKiB)
+        val replace = checkNotNull(CloneAppAction.parsePreview(listOf("replace -")))
+        assertTrue(replace.overwrites)
+        assertNull(replace.copyKiB)
+        assertNull(CloneAppAction.parsePreview(listOf("unknown -")))
     }
 
     private val users = listOf(

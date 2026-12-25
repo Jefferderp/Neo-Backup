@@ -24,7 +24,7 @@ class CloneSelectionTest {
             assertEquals(apps[pkg], id)
             if (pkg == fail) error("unreadable")
             Preview(if (pkg == "a") Operation.REPLACE else Operation.INSTALL, 2)
-        }, freeBytes = { 8192 })
+        })
     }
 
     @Test

@@ -162,17 +162,8 @@ static int digest(const char *path, const char *box) {
     return 0;
 }
 
-static int space(const char *total, const char *used, const char *available) {
-    // Shell has already checked canonical decimal syntax and length. Keep
-    // 64-bit arithmetic here even on devices with a 32-bit mksh.
-    uint64_t t = strtoull(total, NULL, 10), u = strtoull(used, NULL, 10);
-    uint64_t free_kib = strtoull(available, NULL, 10);
-    return !t || u > t || free_kib > t - u || free_kib > INT64_MAX / 1024;
-}
-
 int main(int argc, char **argv) {
     if (argc == 6 && !strcmp(argv[1], "move")) return move(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && !strcmp(argv[1], "digest")) return digest(argv[2], argv[3]);
-    if (argc == 5 && !strcmp(argv[1], "space")) return space(argv[2], argv[3], argv[4]);
     return 2;
 }

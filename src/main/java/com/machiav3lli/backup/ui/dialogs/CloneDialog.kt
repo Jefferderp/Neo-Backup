@@ -75,10 +75,9 @@ internal sealed interface CloneState {
         val route: CloneProfiles.Resolved,
         val items: List<Item>,
         val skipped: Map<String, CloneBatch.Skip>,
-        val free: Long?,
         val overwriteAccepted: Boolean = false,
     ) : CloneState {
-        val plan = CloneBatchPlanner.plan(items.associate { it.pkg to it.preview }, free)
+        val plan = CloneBatchPlanner.plan(items.associate { it.pkg to it.preview })
     }
 
     class Running(val request: Review) : CloneState
@@ -122,7 +121,6 @@ internal class CloneViewModel : ViewModel() {
     private suspend fun review(route: CloneProfiles.Resolved, apps: List<Candidate>, inventory: Map<String, Int>) =
         CloneBatch.prepare(route, apps, inventory,
             preview = { pkg, id -> CloneAppAction.preview(pkg, route, id) },
-            freeBytes = CloneAppAction::destinationFreeBytes,
         )
 
     private fun checkRequest(check: suspend () -> CloneState) {
@@ -141,7 +139,7 @@ internal class CloneViewModel : ViewModel() {
 
     fun acceptOverwrites() {
         val review = state as? CloneState.Review ?: return
-        if (review.plan.blocked == null && review.plan.overwrites.isNotEmpty()) {
+        if (review.plan.overwrites.isNotEmpty()) {
             state = review.copy(overwriteAccepted = true)
         }
     }
@@ -156,8 +154,7 @@ internal class CloneViewModel : ViewModel() {
                 request,
                 currentRoute = { pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles()) },
                 sourceApps = { CloneAppAction.sourceApps(route.ids.source) },
-                preview = { CloneAppAction.preview(it.pkg, route, it.appId) },
-                freeBytes = CloneAppAction::destinationFreeBytes,
+                preview = { CloneAppAction.preview(it.pkg, route, it.appId, estimate = false) },
                 transfer = { CloneAppAction.run(it.pkg, route, it.appId, it.preview.operation) },
             )
         }
@@ -262,7 +259,6 @@ private fun reportMessage(report: CloneBatch.Report): String = buildList {
         CloneBatch.Problem.ROUTE -> stringResource(R.string.clone_route_changed)
         CloneBatch.Problem.IDENTITY -> stringResource(R.string.clone_identity_changed)
         CloneBatch.Problem.OPERATION -> stringResource(R.string.clone_operation_changed)
-        CloneBatch.Problem.STORAGE -> blockerMessage(checkNotNull(report.storage))
         CloneBatch.Problem.NOT_CONFIRMED -> stringResource(R.string.clone_not_confirmed)
         CloneBatch.Problem.PREFLIGHT -> stringResource(R.string.clone_preflight_failed)
         null -> null
@@ -337,15 +333,11 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                         )
                     }
                 } else {
-                    Text(
-                        stringResource(
-                            when (single!!.preview.operation) {
-                                CloneAppAction.Operation.INSTALL -> R.string.clone_install_notice
-                                CloneAppAction.Operation.REPLACE -> R.string.clone_replace_notice
-                            },
-                        ),
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
+                    val notice = when (single!!.preview.operation) {
+                        CloneAppAction.Operation.INSTALL -> stringResource(R.string.clone_install_notice, state.route.to)
+                        CloneAppAction.Operation.REPLACE -> stringResource(R.string.clone_replace_notice)
+                    }
+                    Text(notice, modifier = Modifier.padding(top = 8.dp))
                 }
 
                 if (state.skipped.isNotEmpty()) {
@@ -356,38 +348,31 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                     )
                 }
 
-                state.plan.blocked?.let {
+                // "Are you sure?" for anything that replaces destination data.
+                if (state.plan.overwrites.isNotEmpty()) {
+                    val names = state.items.filter { it.pkg in state.plan.overwrites }.joinToString(", ") { it.label }
                     Text(
-                        blockerMessage(state.plan),
+                        stringResource(R.string.clone_batch_overwrite_warning, names, state.route.to),
                         color = MaterialTheme.colorScheme.error,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(top = 12.dp),
                     )
-                }
-
-                if (state.plan.blocked == null) {
-                    // "Are you sure?" for anything that replaces destination data.
-                    if (state.plan.overwrites.isNotEmpty()) {
-                        val names = state.items.filter { it.pkg in state.plan.overwrites }.joinToString(", ") { it.label }
+                    if (!state.overwriteAccepted) {
                         Text(
-                            stringResource(R.string.clone_batch_overwrite_warning, names, state.route.to),
-                            color = MaterialTheme.colorScheme.error,
+                            stringResource(R.string.clone_batch_overwrite_question),
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 12.dp),
+                            modifier = Modifier.padding(top = 4.dp),
                         )
-                        if (!state.overwriteAccepted) {
-                            Text(
-                                stringResource(R.string.clone_batch_overwrite_question),
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                        }
                     }
+                }
+                if (single == null) {
                     Text(
                         stringResource(R.string.clone_confirm_warning),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(top = 12.dp),
                     )
+                }
+                if (state.plan.overwrites.isNotEmpty()) {
                     Text(
                         stringResource(R.string.clone_retention_notice),
                         style = MaterialTheme.typography.bodySmall,
@@ -398,9 +383,6 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
         },
         confirmButton = {
             when {
-                state.plan.blocked != null -> TextButton(onClick = model::dismiss) {
-                    Text(stringResource(R.string.dialogOK))
-                }
                 // Asking first, running second: the primary button only ever does one.
                 state.plan.overwrites.isNotEmpty() && !state.overwriteAccepted -> TextButton(onClick = model::acceptOverwrites) {
                     Text(stringResource(R.string.clone_batch_overwrite_yes))
@@ -413,17 +395,6 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
         dismissButton = {
             TextButton(onClick = model::dismiss) { Text(stringResource(R.string.dialogCancel)) }
         },
-    )
-}
-
-@Composable
-private fun blockerMessage(plan: CloneBatchPlanner.Plan): String = when (checkNotNull(plan.blocked)) {
-    CloneBatchPlanner.Blocker.INVALID_SIZE -> stringResource(R.string.clone_size_invalid)
-    CloneBatchPlanner.Blocker.UNKNOWN_FREE -> stringResource(R.string.clone_free_unknown)
-    CloneBatchPlanner.Blocker.INSUFFICIENT -> stringResource(
-        R.string.clone_space_insufficient,
-        CloneBatchPlanner.formatBytes(checkNotNull(plan.required)),
-        CloneBatchPlanner.formatBytes(checkNotNull(plan.free)),
     )
 }
 

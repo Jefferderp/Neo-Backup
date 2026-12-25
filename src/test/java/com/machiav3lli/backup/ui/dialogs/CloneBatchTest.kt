@@ -21,46 +21,39 @@ class CloneBatchTest {
     private val events = mutableListOf<String>()
     private val inventory = items.associate { it.pkg to it.appId }
     private val skipped = mapOf("missing" to CloneBatch.Skip.UNAVAILABLE)
-    private val review = CloneState.Review(route, items, skipped, free = 6144)
+    private val review = CloneState.Review(route, items, skipped)
 
     private fun execute(
         request: CloneState.Review = review,
         current: CloneProfiles.Resolved? = route,
         apps: Map<String, Int> = inventory,
         preview: (Item) -> Preview = { it.preview },
-        free: Long? = 6144,
         run: (Item) -> Outcome = { Outcome.Committed() },
     ) = runBlocking {
         CloneBatch.execute(request,
             currentRoute = { current },
             sourceApps = { apps },
             preview = { events += "preview ${it.pkg}"; preview(it) },
-            freeBytes = { events += "df"; free },
             transfer = { events += "run ${it.pkg}"; run(it) },
         )
     }
 
     @Test
-    fun `repreview every app and check fresh aggregate immediately before running in order`() {
-        val report = execute()
-        assertEquals(listOf("preview a", "preview b", "preview c", "df", "run a", "run b", "run c"), events)
+    fun `missing size estimate never blocks an install batch`() {
+        val request = review.copy(items = items.map { it.copy(preview = it.preview.copy(copyKiB = null)) })
+        assertNull(request.plan.required)
+        val report = execute(request)
+        assertEquals(inventory.mapValues { Outcome.Committed() }, report.outcomes)
+    }
+
+    @Test
+    fun `recheck every operation before running in order without a storage query`() {
+        val report = execute(preview = { it.preview.copy(copyKiB = null) })
+        assertEquals(listOf("preview a", "preview b", "preview c", "run a", "run b", "run c"), events)
         assertEquals(inventory.mapValues { Outcome.Committed() }, report.outcomes)
         assertEquals(skipped, report.skipped)
         assertNull(report.problem)
         assertTrue(report.unattempted.isEmpty())
-    }
-
-    @Test
-    fun `fresh individually affordable previews exceeding aggregate or unknown free space run nothing`() {
-        for (free in listOf(null, 12_287L)) {
-            events.clear()
-            val report = execute(preview = { it.preview.copy(copyKiB = 2) }, free = free)
-            assertEquals(listOf("preview a", "preview b", "preview c", "df"), events)
-            assertEquals(12288L, report.storage?.required)
-            assertTrue(report.storage?.blocked != null)
-            assertEquals(listOf("a", "b", "c"), report.unattempted)
-            assertEquals(skipped, report.skipped)
-        }
     }
 
     @Test

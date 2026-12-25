@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" = 8 ] && [ "$1" = --v3 ] || exit 2
+[ "$#" = 8 ] && [ "$1" = --v4 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -97,7 +97,7 @@ verify_absent() {
 
 # Some mksh builds use signed 32-bit arithmetic. Only parse short decimal
 # strings directly; use long division for large sizes. Bound each intermediate
-# BEFORE arithmetic, including the doubled requirement below.
+# before arithmetic. The estimate is advisory and only requested at review.
 limit=1073741823
 too_large() { fail 'App is too large to measure safely'; }
 invalid_size() { fail "Cannot measure: $path"; }
@@ -147,71 +147,46 @@ sum_entries() {
     done
     invalid_size
 }
-block=$("$box" stat -f -c %S "$base/user") || fail 'Cannot measure filesystem block size'
-case "$block" in 1024|2048|4096|8192|16384|32768|65536) unit=$((block / 1024)) ;;
-    *) fail 'Unsupported filesystem block size' ;;
-esac
-measure_data() {
-    data_kib=0
+# Validate source roots in every mode. Only the initial review needs a size;
+# an unavailable estimate must not bypass path checks or prevent cloning.
+data_kib=-
+if [ "$mode" = --preview ]; then
+    block=$("$box" stat -f -c %S "$base/user" 2>/dev/null) || block=
+    case "$block" in
+        1024|2048|4096|8192|16384|32768|65536) unit=$((block / 1024)); data_kib=0 ;;
+    esac
+fi
+inspect_source() {
     for kind in user user_de data obb media; do
         case "$kind" in
             user|user_de) path=$base/$kind/$source_id/$pkg ;;
             *) path=$base/media/$source_id/Android/$kind/$pkg ;;
         esac
-        if [ -L "$path" ]; then invalid_size; fi
-        if [ "$kind" != user ] && [ -L "${path%/*}" ]; then invalid_size; fi
+        if [ -L "$path" ] || { [ "$kind" != user ] && [ -L "${path%/*}" ]; }; then
+            fail "Unsafe source path: $path"
+        fi
         if [ ! -d "$path" ]; then
-            case "$kind" in user|user_de) invalid_size ;; esac
+            case "$kind" in user|user_de) fail "Missing source directory: $path" ;; esac
             verify_absent "$path"
             continue
         fi
-        tree=$({ "$box" find "$path" -exec "$box" stat -c '%s %b' '{}' + && echo complete; } | sum_entries) || exit 1
-        [ "$tree" -le $((limit - data_kib)) ] || too_large
-        data_kib=$((data_kib + tree))
+        [ "$data_kib" != - ] || continue
+        if tree=$({ "$box" find "$path" -exec "$box" stat -c '%s %b' '{}' + && echo complete; } | sum_entries) &&
+            [ -n "$tree" ] && [ "$tree" -le $((limit - data_kib)) ]; then
+            data_kib=$((data_kib + tree))
+        else
+            data_kib=-
+        fi
     done
 }
-measure_data
+inspect_source
 # Both operations reuse the base APK and splits; install-existing doesn't copy code.
-if [ "$mode" = --preview ]; then
-    check_target
+# Recheck the package after inspecting the source and before any install.
+check_target
+if [ "$mode" = --preview ] || [ "$mode" = --recheck ]; then
     echo "$operation $data_kib"
     exit 0
 fi
-[ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
-
-unknown_space() { fail 'Cannot determine free space'; }
-check_space() {
-    space=$("$box" df -Pk "$base/user") || unknown_space
-    {
-        read -r fs units used_col avail_col cap_col mounted suffix extra_header || unknown_space
-        read -r device capacity used avail_kib percent mount extra || unknown_space
-        if read -r _; then unknown_space; fi
-    } <<EOF
-$space
-EOF
-    [ "$fs $used_col $avail_col $mounted" = 'Filesystem Used Available Mounted' ] || unknown_space
-    case "$units" in 1024-blocks|1K-blocks) ;; *) unknown_space ;; esac
-    case "$cap_col" in Capacity|Use%) ;; *) unknown_space ;; esac
-    case "$suffix$extra_header" in ''|on) ;; *) unknown_space ;; esac
-    case "$percent" in [0-9]%|[1-9][0-9]%|100%) ;; *) unknown_space ;; esac
-    if [ -z "$device" ] || [ "$mount" != /data ] || [ -n "$extra" ]; then unknown_space; fi
-    for count in "$capacity" "$used" "$avail_kib"; do
-        case "$count" in ''|*[!0-9]*|0?*) unknown_space ;; esac
-        [ "${#count}" -le 16 ] || unknown_space
-    done
-    "$helper" space "$capacity" "$used" "$avail_kib" || unknown_space
-    need_kib=$((data_kib * 2))
-    # df may report more than INT_MAX KiB. Compare canonical decimal strings
-    # by length then lexicographically; never evaluate free space as an integer.
-    # shellcheck disable=SC2071,SC3012
-    if [ "${#avail_kib}" -lt "${#need_kib}" ] ||
-        { [ "${#avail_kib}" -eq "${#need_kib}" ] && [ "$avail_kib" \< "$need_kib" ]; }; then
-        fail "Not enough free space: needs $need_kib KiB, has $avail_kib KiB"
-    fi
-}
-check_space
-# Sizing can take minutes. Do not trust the operation from before the walk.
-check_target
 [ "$mode" = "--$operation" ] || fail 'Destination changed. Review the clone again.'
 if [ "$operation" = install ]; then
     pm install-existing --user "$target_id" "$pkg" || fail 'Cannot install destination app'
@@ -273,9 +248,7 @@ stop_and_verify() {
 }
 am force-stop --user "$source_id" "$pkg" || fail 'Cannot stop source app'
 stop_and_verify
-# Include any source growth between preview and shutdown in admission.
-measure_data
-check_space
+inspect_source
 scan_processes
 [ -z "$running" ] || fail "$running app restarted before staging"
 

@@ -36,7 +36,10 @@ case "$1" in
         echo package:org.example.app
     fi ;;
   path)
-    if [ "$3" = "${MISSING_USER:-10}" ] && [ ! -e installed ]; then exit "${ABSENT_STATUS:-1}"; fi
+    if [ "$3" = "${MISSING_USER:-10}" ] && [ ! -e installed ]; then
+        if [ -n "$RACE" ]; then touch installed; fi
+        exit "${ABSENT_STATUS:-1}"
+    fi
     echo package:/base.apk
     if [ "$3" != 10 ] || [ -z "$MISMATCH" ]; then echo package:/split.apk; fi
     if [ -f pm_error ]; then exit 1; fi ;;
@@ -47,7 +50,7 @@ esac''')
 case "$1" in
   get-started-user-state) echo "${STATE:-RUNNING_UNLOCKED}"
       if [ -n "$STATE_ERROR" ]; then exit 1; fi ;;
-  force-stop) if [ -n "$GROW" ]; then touch grown; fi ;;
+  force-stop) true ;;
   *) exit 1 ;;
 esac''')
         self.mock('ls', 'echo "u:object_r:app_data_file:s0:c123,c456 $2"')
@@ -60,6 +63,7 @@ exec /bin/mkdir "$@"''')
   ls) if [ -n "$LIST_ERROR" ] && [ "$2" = -A1 ]; then exit 1; fi
       if [ -z "$TOYBOX" ]; then shift; exec /bin/ls "$@"; fi ;;
   stat)
+    if [ "$2" = -f ] && [ -n "$BLOCK_ERROR" ]; then exit 1; fi
     case "$2:$3:$4" in
       -c:%u:*/10/org.example.app) echo 1010123; exit ;;
       -c:%u:*/0/org.example.app) echo 10123; exit ;;
@@ -68,14 +72,11 @@ exec /bin/mkdir "$@"''')
   find)
     if [ -n "$INSTALL_ON_WALK" ]; then touch installed; fi
     if [ "$3" = -exec ] && [ -z "$REAL_SIZE" ]; then
-        if [ -f grown ]; then echo '10485760 8'; else echo "${ENTRY_BYTES:-4096} ${BLOCKS:-8}"; fi
+        echo "${ENTRY_BYTES:-4096} ${BLOCKS:-8}"
         if [ -n "$FIND_FAILS" ]; then exit 1; fi
         exit 0
     fi ;;
-  df) if [ -n "$RACE" ]; then touch installed; fi
-      echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
-      echo "/dev/test ${CAPACITY:-9999999999} ${USED:-4096} ${AVAIL_KB:-1048576} 1% /data"
-      if [ -n "$DF_FAILS" ]; then exit 1; fi; exit 0 ;;
+  df) exit 1 ;;
   chown) exit 0 ;;
   move)
       if [ -n "$UPDATE_DURING_MOVE" ]; then touch pm_error; fi
@@ -137,7 +138,7 @@ exec /bin/mkdir "$@"''')
             if [ -n "$MOVE_ERROR" ]; then touch space_exhausted; exit 1; fi ;;
       esac
       exec "$NATIVE" "$@" ;;
-  digest|space) exec "$NATIVE" "$@" ;;
+  digest) exec "$NATIVE" "$@" ;;
   rm) if [ -n "$CLEANUP_ERROR" ]; then touch injected; exit 1; fi
       if [ -n "$LATE_CLEANUP" ] && [ ! -f injected ]; then
           printf late > "$LATE_CLEANUP/late" && touch injected
@@ -224,7 +225,7 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v3', 'box', mode, PKG, source, target, '10123', 'box'],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v4', 'box', mode, PKG, source, target, '10123', 'box'],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                        NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
@@ -415,14 +416,20 @@ exec "$@"''')
             self.assertIn(f'NB_BACKUP {kept.parents[1]}', result.stdout)
         self.assertNotIn('NB_CLEANUP', result.stdout)
 
-    def test_impossible_df(self):
+    def test_no_free_space_probe_for_preview_install_or_replace(self):
         self.fresh()
-        for capacity, used, available in [(10, 9, 1048576), (100, 51, 50), (5000000000, 4999999999, 42),
-                                          (9999999999999999, 0, 9007199254740992)]:
-            result = self.clone(CAPACITY=capacity, USED=used, AVAIL_KB=available)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('Cannot determine free space', result.stderr)
-        self.assertNotIn('install-existing', (self.root / 'calls').read_text())
+        for mode in ('--preview', '--recheck', '--install', '--replace'):
+            result = self.clone(mode=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('box df ', (self.root / 'calls').read_text())
+
+    def test_unavailable_estimate_does_not_block_install(self):
+        self.fresh()
+        preview = self.clone(mode='--preview', FIND_FAILS=1)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout.split(), ['install', '-'])
+        result = self.clone(FIND_FAILS=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_preview_is_read_only_and_distinguishes_install_from_replace(self):
         for expected in ('install', 'replace'):
@@ -483,14 +490,7 @@ exec "$@"''')
         self.assertIn('Source app', result.stderr)
         self.assertNotIn('box cp', (self.root / 'calls').read_text())
 
-    def test_recheck_sizes_after_force_stop(self):
-        (self.root / 'installed').touch()
-        result = self.clone(GROW=1, AVAIL_KB=100)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Not enough free space', result.stderr)
-        self.assertNotIn('box cp', (self.root / 'calls').read_text())
-
-    def test_concurrent_install_during_measurement_aborts(self):
+    def test_concurrent_install_between_package_checks_aborts(self):
         self.fresh()
         result = self.clone(RACE=1)
         self.assertNotEqual(result.returncode, 0)
@@ -526,12 +526,6 @@ exec "$@"''')
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.pair(PATHS[0])[1] / 'cache/late').exists())
         self.assert_recovery(result, PATHS[1:])
-
-    def test_malformed_free_space_aborts(self):
-        self.fresh()
-        for value in ('100 bogus', '1234567890123456789012', '00000', '-1'):
-            self.assertNotEqual(self.clone(AVAIL_KB=value).returncode, 0, value)
-        self.assertNotIn('install-existing', (self.root / 'calls').read_text())
 
     def test_post_staging_stop_is_verified(self):
         (self.root / 'installed').touch()
@@ -740,41 +734,12 @@ exec "$@"''')
         self.assertTrue((src / '.hidden file').is_file())
 
 
-    def test_refuse_when_destination_storage_is_insufficient(self):
-        (self.root / 'installed').touch()
-        # replace needs 2 * 5 * 4 KiB = 40 KiB; leave one byte short
-        result = self.clone(AVAIL_KB=39)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Not enough free space', result.stderr)
-        self.assertIn('needs 40 KiB, has 39 KiB', result.stderr)
-        calls = (self.root / 'calls').read_text()
-        self.assertNotIn('force-stop', calls)
-        self.assertNotIn('box cp', calls)
-        for tree in PATHS:
-            self.assertEqual((self.pair(tree)[1] / 'stale').read_text(), 'old')
-
     def test_install_existing_reuses_even_a_huge_apk(self):
         self.fresh()
-        result = self.clone(AVAIL_KB=40, APK_SIZE=2**32 - 1)
+        result = self.clone(APK_SIZE=2**32 - 1)
         self.assertNotIn('box stat -c %s /base.apk', (self.root / 'calls').read_text())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'installed').exists())
-
-    def test_install_refuses_when_data_would_not_fit(self):
-        result = self.clone(AVAIL_KB=39)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Not enough free space', result.stderr)
-        self.assertNotIn('install-existing', (self.root / 'calls').read_text())
-
-    def test_replace_needs_no_room_for_the_shared_apk(self):
-        (self.root / 'installed').touch()
-        result = self.clone(AVAIL_KB=40)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_storage_check_is_bypassed_only_when_df_is_unreadable_in_preview(self):
-        # A preview must never fail because of space; it only reports.
-        result = self.clone(mode='--preview', AVAIL_KB=0)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_destination_is_confirmed_dead_before_data_moves(self):
         (self.root / 'installed').touch()
@@ -820,46 +785,18 @@ exec "$@"''')
         self.assertIn('am force-stop --user 10 org.example.app', calls[:first_copy])
 
 
-    def test_huge_app_sizes_do_not_overflow_the_space_check(self):
-        # 3 GiB per tree x 5 = 15 GiB of data: beyond a 32-bit byte count. The check
-        # must still refuse (30 GiB needed) rather than wrap around and pass.
-        (self.root / 'installed').touch()
-        result = self.clone(ENTRY_BYTES=3 * 1024**3, AVAIL_KB=29 * 1024 * 1024)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Not enough free space', result.stderr)
-        self.assertIn('needs 31457280 KiB', result.stderr)
-        self.assertNotIn('box cp', (self.root / 'calls').read_text())
-
     def test_huge_app_sizes_report_exact_kib_in_preview(self):
         (self.root / 'installed').touch()
         result = self.clone(mode='--preview', ENTRY_BYTES=3 * 1024**3)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split(), ['replace', str(15 * 1024**2)])
 
-    def test_huge_app_that_fits_is_cloned(self):
-        (self.root / 'installed').touch()
-        result = self.clone(ENTRY_BYTES=3 * 1024**3, AVAIL_KB=30 * 1024 * 1024)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.pair(PATHS[0])[1] / 'stale').exists())
-
-
-    def test_preview_fails_closed_when_a_size_cannot_be_measured(self):
-        for env in ({'FIND_FAILS': '1'}, {'ENTRY_BYTES': 'not-a-number'}, {'BLOCKS': '12x'}):
+    def test_partial_or_invalid_measurements_omit_the_estimate(self):
+        for env in ({'BLOCK_ERROR': '1'}, {'FIND_FAILS': '1'}, {'ENTRY_BYTES': 'not-a-number'}, {'BLOCKS': '12x'}):
             result = self.clone(mode='--preview', **env)
-            self.assertNotEqual(result.returncode, 0, env)
-            self.assertIn('Cannot measure', result.stderr, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ['install', '-'], env)
             self.assertNotIn('force-stop', (self.root / 'calls').read_text())
-
-    def test_clone_refuses_when_free_space_cannot_be_determined(self):
-        (self.root / 'installed').touch()
-        result = self.clone(DF_FAILS='1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Cannot determine free space', result.stderr)
-        calls = (self.root / 'calls').read_text()
-        self.assertNotIn('install-existing', calls)
-        self.assertNotIn('box cp', calls)
-        for tree in PATHS:
-            self.assertEqual((self.pair(tree)[1] / 'stale').read_text(), 'old')
 
     def test_real_sparse_and_hardlinked_copies(self):
         (self.root / 'installed').touch()
@@ -874,9 +811,7 @@ exec "$@"''')
         self.assertEqual(result.returncode, 0, result.stderr)
         kib = int(result.stdout.split()[1])
         self.assertGreaterEqual(kib, 22 * 1024)
-        self.assertNotEqual(self.clone(REAL_SIZE=1, AVAIL_KB=kib * 2 - 1).returncode, 0)
-        self.assertTrue((dst / 'stale').exists())
-        result = self.clone(REAL_SIZE=1, AVAIL_KB=kib * 2)
+        result = self.clone()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((dst / 'sparse').stat().st_size, 16 * 1024**2)
         self.assertLessEqual(sum(p.stat().st_blocks for p in dst.iterdir()), kib * 2)
@@ -884,17 +819,28 @@ exec "$@"''')
     def test_boundary_and_wraparound_sizes(self):
         for size in (2**40 // 5 + 1, 2**42, 2**63 - 1):
             result = self.clone(mode='--preview', ENTRY_BYTES=size)
-            self.assertNotEqual(result.returncode, 0, size)
-        (self.root / 'installed').touch()
-        result = self.clone(AVAIL_KB=2**32, ENTRY_BYTES=2**31 + 1)
-        self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ['install', '-'], size)
 
-    def test_oversized_app_is_refused_rather_than_wrapping(self):
-        # ~286 GiB per tree x 5 = ~1.4 TiB, past the 1 TiB guard: must fail, not wrap.
-        result = self.clone(ENTRY_BYTES=300_000_000 * 1024)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('too large', result.stderr)
-        self.assertNotIn('box cp', (self.root / 'calls').read_text())
+    def test_recheck_does_not_measure_or_lose_overwrite_status(self):
+        (self.root / 'installed').touch()
+        result = self.clone(mode='--recheck')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ['replace', '-'])
+        calls = (self.root / 'calls').read_text()
+        for command in ('box find', 'box stat -f', 'box df', 'force-stop', 'install-existing'):
+            self.assertNotIn(command, calls)
+
+    def test_unknown_estimate_does_not_hide_unsafe_source(self):
+        self.fresh()
+        src, _ = self.pair(PATHS[-1])
+        shutil.rmtree(src)
+        src.symlink_to(self.root)
+        for mode in ('--preview', '--recheck', '--install'):
+            result = self.clone(mode=mode, BLOCK_ERROR=1)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Unsafe source path', result.stderr)
+        self.assertNotIn('install-existing', (self.root / 'calls').read_text())
 
 
 if __name__ == '__main__':

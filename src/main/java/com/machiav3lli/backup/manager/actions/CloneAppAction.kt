@@ -77,16 +77,18 @@ object CloneAppAction {
     }
 
     internal const val MAX_COPY_KIB = 1_073_741_823L
-    private val previewLine = Regex("""(install|replace)[ \t]+([0-9]+)""")
+    private val previewLine = Regex("""(install|replace)[ \t]+([0-9]+|-)""")
 
-    data class Preview(val operation: Operation, val copyKiB: Long) {
+    data class Preview(val operation: Operation, val copyKiB: Long?) {
         val overwrites: Boolean get() = operation == Operation.REPLACE
     }
 
     internal fun parsePreview(lines: List<String>): Preview? {
         val line = lines.singleOrNull()?.trim(' ', '\t') ?: return null
         val (mode, size) = previewLine.matchEntire(line)?.destructured ?: return null
-        val copyKiB = size.toLongOrNull()?.takeIf { it <= MAX_COPY_KIB } ?: return null
+        val copyKiB = if (size == "-") null else {
+            size.toLongOrNull()?.takeIf { it <= MAX_COPY_KIB } ?: return null
+        }
         return Preview(if (mode == "install") Operation.INSTALL else Operation.REPLACE, copyKiB)
     }
 
@@ -98,8 +100,8 @@ object CloneAppAction {
         val preview: Preview,
     )
 
-    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int): Preview {
-        val result = invokeScript(pkg, route, appId, "--preview")
+    suspend fun preview(pkg: String, route: CloneProfiles.Resolved, appId: Int, estimate: Boolean = true): Preview {
+        val result = invokeScript(pkg, route, appId, if (estimate) "--preview" else "--recheck")
         check(result.isSuccess) { result.err.joinToString("\n").ifBlank { "Preview failed (exit ${result.code})" } }
         return checkNotNull(parsePreview(result.out)) { "Cannot verify destination package" }
     }
@@ -163,29 +165,6 @@ object CloneAppAction {
         return parseOutcome(result.code, result.out, result.err)
     }
 
-    /** Free bytes on the data partition that holds every profile's app storage. */
-    suspend fun destinationFreeBytes(): Long? = withContext(Dispatchers.IO) {
-        val result = runAsRoot("df -Pk /data", throwFail = false)
-        parseFreeBytes(result.isSuccess, result.out)
-    }
-
-    private val dfHeader = Regex(
-        """Filesystem\s+(?:1024-blocks|1K-blocks)\s+Used\s+Available\s+(?:Capacity|Use%)\s+Mounted(?: on)?"""
-    )
-    private val dfRow = Regex("""\S+\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)%\s+/data""")
-
-    internal fun parseFreeBytes(success: Boolean, lines: List<String>): Long? {
-        if (!success || lines.size != 2 || !dfHeader.matches(lines[0].trim())) return null
-        val (total, used, available, percent) = dfRow.matchEntire(lines[1].trim())?.destructured ?: return null
-        // Match the shell's canonical decimal bounds before doing arithmetic.
-        if (listOf(total, used, available, percent).any { it.length > 16 || it.length > 1 && it[0] == '0' }) return null
-        val blocks = total.toLong()
-        val taken = used.toLong()
-        val free = available.toLong()
-        if (blocks == 0L || percent.toLong() > 100 || free > blocks - taken || free > Long.MAX_VALUE / 1024) return null
-        return free * 1024
-    }
-
     private suspend fun invokeScript(
         pkg: String,
         route: CloneProfiles.Resolved,
@@ -202,7 +181,7 @@ object CloneAppAction {
                 "Clone script not available"
             }
             val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
-            val command = "sh ${quote(script)} --v3 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
+            val command = "sh ${quote(script)} --v4 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}"
             runAsRoot(command, throwFail = false)
         }
     }

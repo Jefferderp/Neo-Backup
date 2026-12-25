@@ -429,11 +429,8 @@
     <string name="clone_save_error">Could not save clone profiles.</string>
     <string name="clone_choose_profiles">Check the source and destination in Settings → %1$s → %2$s.</string>
     <string name="clone_confirm">Clone %1$s from %2$s to %3$s?\n\nNeo Backup will stop both copies, use the same APK and splits, and copy internal data, device-protected data, external data, OBB files and media. You may need to sign in again.</string>
-    <string name="clone_install_notice">The app is not installed in the destination. Neo Backup will enable the existing APK and splits there.</string>
+    <string name="clone_install_notice">Neo Backup will install the app in %1$s using the APK already on this device. No download is needed.</string>
     <string name="clone_replace_notice">The destination has the app or leftover app data. Its data will be replaced, not merged. Back it up first.</string>
-    <string name="clone_size_invalid">Could not verify the required storage. Nothing will be cloned.</string>
-    <string name="clone_free_unknown">Could not verify free space on /data. Nothing will be cloned.</string>
-    <string name="clone_space_insufficient">Not enough free space on /data. Needed: %1$s. Available: %2$s.</string>
     <string name="clone_progress">Cloning %1$s from %2$s to %3$s…</string>
     <string name="clone_success">Cloned %1$s from %2$s to %3$s.</string>
     <string name="clone_error">Cloning failed.</string>
@@ -442,7 +439,7 @@
     <string name="clone_replace_short">replace data</string>
     <string name="clone_batch_title">Clone %1$d apps to profile</string>
     <string name="clone_batch_confirm">Clone these apps from %1$s to %2$s?</string>
-    <string name="clone_batch_space">Estimated free space needed at the destination: %1$s.</string>
+    <string name="clone_batch_space">Estimated space for cloning: %1$s.</string>
     <string name="clone_batch_overwrite_warning">Existing data in %2$s will be overwritten: %1$s</string>
     <string name="clone_batch_unavailable">Skipped (unavailable in the source profile): %1$s</string>
     <string name="clone_batch_ineligible">Skipped (not eligible for cloning): %1$s</string>

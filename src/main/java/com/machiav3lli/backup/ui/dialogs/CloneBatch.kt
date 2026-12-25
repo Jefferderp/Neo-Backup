@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.withLock
 
 internal object CloneBatch {
     enum class Skip { INELIGIBLE, UNAVAILABLE }
-    enum class Problem { ROUTE, IDENTITY, OPERATION, PREFLIGHT, STORAGE, NOT_CONFIRMED }
+    enum class Problem { ROUTE, IDENTITY, OPERATION, PREFLIGHT, NOT_CONFIRMED }
 
     data class Report(
         val route: Resolved,
@@ -20,7 +20,6 @@ internal object CloneBatch {
         val skipped: Map<String, Skip>,
         val problem: Problem?,
         val detail: String? = null,
-        val storage: CloneBatchPlanner.Plan? = null,
     ) : CloneState
 
     data class Candidate(val pkg: String, val label: String = pkg, val eligible: Boolean = true)
@@ -35,7 +34,6 @@ internal object CloneBatch {
         candidates: List<Candidate>,
         inventory: Map<String, Int>,
         preview: suspend (String, Int) -> Preview,
-        freeBytes: suspend () -> Long?,
     ): CloneState {
         val skipped = linkedMapOf<String, Skip>()
         val ready = candidates.distinctBy { it.pkg }.filter { app ->
@@ -55,7 +53,7 @@ internal object CloneBatch {
                 Item(app.pkg, id, app.label, preview(app.pkg, id))
             }
             active = null
-            CloneState.Review(route, items, skipped, freeBytes())
+            CloneState.Review(route, items, skipped)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -72,33 +70,28 @@ internal object CloneBatch {
         currentRoute: suspend () -> Resolved?,
         sourceApps: suspend () -> Map<String, Int>,
         preview: suspend (Item) -> Preview,
-        freeBytes: suspend () -> Long?,
         transfer: suspend (Item) -> Outcome,
     ): Report = batchLock.withLock {
         val outcomes = linkedMapOf<String, Outcome>()
         var active: String? = null
-        fun report(problem: Problem?, detail: String? = null, storage: CloneBatchPlanner.Plan? = null) = Report(
+        fun report(problem: Problem?, detail: String? = null) = Report(
             request.route, outcomes, active,
             request.items.drop(outcomes.size).map { it.pkg }.filterNot { it == active },
-            request.skipped, problem, detail, storage,
+            request.skipped, problem, detail,
         )
 
         if (!request.plan.canRun(request.overwriteAccepted)) return report(Problem.NOT_CONFIRMED)
         try {
             if (currentRoute() != request.route) return report(Problem.ROUTE)
             val inventory = sourceApps()
-            val fresh = linkedMapOf<String, Preview>()
             for (item in request.items) {
                 active = item.pkg
                 if (inventory[item.pkg] != item.appId) return report(Problem.IDENTITY)
                 val checked = preview(item)
                 if (checked.operation != item.preview.operation) return report(Problem.OPERATION)
-                fresh[item.pkg] = checked
             }
             active = null
             if (currentRoute() != request.route) return report(Problem.ROUTE)
-            val plan = CloneBatchPlanner.plan(fresh, freeBytes())
-            if (plan.blocked != null) return report(Problem.STORAGE, storage = plan)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
