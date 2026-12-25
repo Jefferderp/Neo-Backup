@@ -279,10 +279,6 @@ private fun outcomeMessage(pkg: String, outcome: Outcome): String = buildList {
         is Outcome.Committed -> {
             val label = if (outcome.cleanup.isEmpty()) R.string.clone_committed else R.string.clone_cleanup_warning
             add(stringResource(label, pkg))
-            if (outcome.backups.isNotEmpty()) {
-                add(stringResource(R.string.clone_previous_data_kept))
-                addAll(outcome.backups)
-            }
             if (outcome.cleanup.isNotEmpty()) {
                 add(stringResource(R.string.clone_cleanup_paths))
                 addAll(outcome.cleanup)
@@ -374,7 +370,7 @@ private fun ReviewDialog(state: CloneState.Review, model: CloneViewModel) {
                 }
                 if (state.plan.overwrites.isNotEmpty()) {
                     Text(
-                        stringResource(R.string.clone_retention_notice),
+                        stringResource(R.string.clone_no_backup_notice),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(top = 8.dp),
                     )

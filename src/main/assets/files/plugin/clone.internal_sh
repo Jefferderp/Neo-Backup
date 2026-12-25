@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" = 8 ] && [ "$1" = --v4 ] || exit 2
+[ "$#" = 8 ] && [ "$1" = --v5 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -292,6 +292,11 @@ move_contents() {
 
 # Work directories only contain fixed paths and mktemp's alphanumeric suffix.
 work_dirs=
+work_ids=
+same_work() {
+    lookup_id "$work" "$work_ids" || return 1
+    actual=$("$box" stat -c '%d:%i' "$work") && [ "$actual" = "$key" ] && [ ! -L "$work" ]
+}
 removals=
 planned_removal() {
     case " $removals " in *" $work "*) return 0 ;; *) return 1 ;; esac
@@ -314,6 +319,7 @@ unchanged() {
     actual=$(inventory "$1") && expected=$("$box" cat "$work/before") && [ "$actual" = "$expected" ]
 }
 recover() {
+    same_work || return 1
     lookup_id "$dst" "$roots" || return 1
     case " $created " in
         *" $work "*)
@@ -342,52 +348,80 @@ recover() {
     "$box" rmdir "$work/old" || return 1
 }
 
-rollback_work() {
-    recover || return 1
+# Only delete entries matching the pre-displacement (or pre-copy) inventory.
+# The helper checks the hash and removes only the names and inodes it saw.
+prune_verified() {
+    same_work || return 1
+    expected=$("$box" cat "$work/$2") || return 1
+    "$helper" prune "$work" "$1" "$box" "$expected" "$key"
+}
+remove_journal() {
+    same_work || return 1
+    "$box" rm -f "$work/before" "$work/previous" "$work/info" && "$box" rmdir "$work"
+}
+finish_rollback() {
+    same_work || return 1
     case " $created $swapping " in
         *" $work "*)
-            # A writer can still use an open fd after retraction and even
-            # after a matching digest. Verify for diagnostics, never deletion.
-            unchanged "$work/new" || echo "Retracted tree changed or cannot be verified: $work/new" >&2
-            return 1 ;;
-        *) "$box" rm -rf "$work" ;;
+            prune_verified new before || {
+                echo "Retracted tree changed or cannot be verified: $work/new" >&2
+                return 1
+            }
+            "$box" rm -rf "$work/partial" || return 1
+            if [ -d "$work/old" ]; then "$box" rmdir "$work/old" || return 1; fi
+            remove_journal ;;
+        *) # Never published our staging tree. recover restored any originals.
+            "$box" rm -rf "$work" ;;
     esac
 }
-
-# Never recursively delete a displaced tree. Even an empty directory can
-# receive a write via an open fd. rmdir is atomic with respect to that write.
 finish_work() {
+    same_work || return 1
     "$box" rm -rf "$work/partial" || return 1
     if [ -d "$work/new" ]; then "$box" rmdir "$work/new" || return 1; fi
     for previous in "$work/old" "$work/removed"; do
         [ -d "$previous" ] || continue
         if [ "$mode" = --install ]; then
+            # Install consent never permits removing a file, even a late write.
             "$box" find "$previous" -depth -type d -exec "$box" rmdir '{}' + || return 1
             [ ! -d "$previous" ] || return 1
+        elif [ "$previous" = "$work/old" ] && "$box" rmdir "$previous" 2>/dev/null; then
+            continue
         else
-            # Keep even a removed empty external root: its absence is a change.
-            if [ "$previous" = "$work/old" ] && "$box" rmdir "$previous" 2>/dev/null; then continue; fi
-            echo "NB_BACKUP $work"
-            return 0
+            prune_verified "${previous##*/}" previous || return 1
         fi
     done
-    "$box" rm -f "$work/before" "$work/info" && "$box" rmdir "$work"
+    remove_journal
 }
 cleanup() {
     status=$?
     trap - EXIT
     trap '' HUP INT TERM
-    if $committed; then status=0; fi
-    for work in $work_dirs; do
-        dst=${work%/*}/$pkg
-        if $committed; then
+    if $committed; then
+        status=0
+        for work in $work_dirs; do
             finish_work || echo "NB_CLEANUP $work"
-        elif ! rollback_work; then
-            echo "Recovery needed: $work" >&2
-            echo "NB_RECOVERY $work"
-            status=1
-        fi
-    done
+        done
+    else
+        # Restore every live tree first. Only then verify and discard retracted
+        # copies, so changes made during later rollback steps are visible too.
+        restored=
+        for work in $work_dirs; do
+            dst=${work%/*}/$pkg
+            if recover; then
+                restored="$restored $work"
+            else
+                echo "Recovery needed: $work" >&2
+                echo "NB_RECOVERY $work"
+                status=1
+            fi
+        done
+        for work in $restored; do
+            if ! finish_rollback; then
+                echo "NB_RECOVERY $work"
+                status=1
+            fi
+        done
+    fi
     echo NB_FINISHED
     exit "$status"
 }
@@ -467,6 +501,8 @@ for kind in user user_de data obb media; do
     # SIGKILL skips EXIT. Give the client the possible recovery locations
     # before any live data moves; NB_FINISHED narrows them to retained paths.
     echo "NB_PENDING $work"
+    work_id=$("$box" stat -c '%d:%i' "$work") || fail "Cannot identify temporary directory: $work"
+    work_ids="$work_ids $work:$work_id"
     # Record all five source inventories before making the first copy.
     echo "$kind $src $dst ${owner:-none}" > "$work/info"
     # Only a verified missing external source authorizes removing a tree.
@@ -476,6 +512,9 @@ for kind in user user_de data obb media; do
         removals="$removals $work"
     else
         inventory "$src" > "$work/before" || fail "Cannot verify source: $src"
+    fi
+    if [ "$mode" = --replace ] && [ "$dst_id" != absent ]; then
+        inventory "$dst" > "$work/previous" || fail "Cannot verify previous data: $dst"
     fi
 done
 

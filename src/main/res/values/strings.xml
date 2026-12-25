@@ -443,9 +443,8 @@
     <string name="clone_batch_overwrite_warning">Existing data in %2$s will be overwritten: %1$s</string>
     <string name="clone_batch_unavailable">Skipped (unavailable in the source profile): %1$s</string>
     <string name="clone_batch_ineligible">Skipped (not eligible for cloning): %1$s</string>
-    <string name="clone_retention_notice">Neo Backup keeps replaced data in root-only folders. It takes up space until you remove it manually. Verify the clone first.</string>
+    <string name="clone_no_backup_notice">Neo Backup deletes the previous data after verifying the clone. Back up anything you want to keep first.</string>
     <string name="clone_committed">Committed: %1$s</string>
-    <string name="clone_previous_data_kept">Previous data kept at:</string>
     <string name="clone_cleanup_warning">Committed with a cleanup warning: %1$s</string>
     <string name="clone_cleanup_paths">Cleanup incomplete at:</string>
     <string name="clone_recovery_required">Manual recovery required: %1$s\nThe destination may have changed. Check it before retrying. Do not delete recovery files.</string>

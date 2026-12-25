@@ -14,19 +14,19 @@ class CloneAppActionTest {
     private val de = "/data/user_de/0/.nb-clone.Def56789"
 
     @Test
-    fun `commit with retained previous data is not a cleanup warning`() {
+    fun `unexpected legacy backup markers are not clean commits`() {
         val out = listOf("Package org.example installed for user: 0", "NB_PENDING $ce", "NB_PENDING $de",
             "NB_COMMITTED", "NB_BACKUP $ce", "NB_BACKUP $de", "NB_FINISHED")
-        assertEquals(Outcome.Committed(backups = listOf(ce, de)), CloneAppAction.parseOutcome(0, out, emptyList()))
+        assertEquals(Outcome.RecoveryRequired(listOf(ce, de), null), CloneAppAction.parseOutcome(0, out, emptyList()))
         assertEquals(Outcome.Committed(), CloneAppAction.parseOutcome(0,
             listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_FINISHED"), emptyList()))
     }
 
     @Test
-    fun `cleanup warnings and rollback paths are independent on commit`() {
+    fun `cleanup warnings list only unfinished paths on commit`() {
         val out = listOf("NB_PENDING $ce", "NB_PENDING $de", "NB_COMMITTED", "NB_CLEANUP $ce",
-            "NB_BACKUP $de", "NB_FINISHED")
-        assertEquals(Outcome.Committed(backups = listOf(de), cleanup = listOf(ce)),
+            "NB_FINISHED")
+        assertEquals(Outcome.Committed(cleanup = listOf(ce)),
             CloneAppAction.parseOutcome(0, out, listOf("rmdir failed")))
     }
 
@@ -52,15 +52,15 @@ class CloneAppActionTest {
     fun `missing or conflicting commit evidence requires inspection instead of continuing`() {
         for (out in listOf(emptyList(), listOf("pm: NB_COMMITTED"), listOf("NB_COMMITTED "),
             listOf("NB_COMMITTED"), listOf("NB_COMMITTED", "NB_FINISHED"),
-            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_BACKUP $de", "NB_FINISHED"),
-            listOf("NB_PENDING $ce", "NB_BACKUP $ce", "NB_COMMITTED", "NB_FINISHED"),
-            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_FINISHED", "NB_BACKUP $ce"),
-            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_BACKUP $ce", "NB_CLEANUP $ce", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_CLEANUP $de", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_CLEANUP $ce", "NB_COMMITTED", "NB_FINISHED"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_FINISHED", "NB_CLEANUP $ce"),
+            listOf("NB_PENDING $ce", "NB_COMMITTED", "NB_CLEANUP $ce", "NB_CLEANUP $ce", "NB_FINISHED"),
             listOf("NB_COMMITTED", "NB_COMMITTED"), listOf("NB_COMMITTED", "NB_RECOVERY $ce"),
-            listOf("NB_COMMITTED", "NB_BACKUP relative"))) {
+            listOf("NB_COMMITTED", "NB_CLEANUP relative"))) {
             assertTrue(CloneAppAction.parseOutcome(0, out, emptyList()) is Outcome.RecoveryRequired, out.toString())
         }
-        val partial = CloneAppAction.parseOutcome(1, listOf("NB_COMMITTED", "NB_BACKUP $ce"), emptyList())
+        val partial = CloneAppAction.parseOutcome(1, listOf("NB_COMMITTED", "NB_CLEANUP $ce"), emptyList())
         assertEquals(listOf(ce), (partial as Outcome.RecoveryRequired).paths)
     }
 
@@ -71,10 +71,10 @@ class CloneAppActionTest {
             assertEquals(Outcome.RecoveryRequired(listOf(ce, de), null),
                 CloneAppAction.parseOutcome(code, pending, emptyList()))
         }
-        val committed = pending + listOf("NB_COMMITTED", "NB_BACKUP $ce")
+        val committed = pending + listOf("NB_COMMITTED", "NB_CLEANUP $ce")
         assertEquals(Outcome.RecoveryRequired(listOf(ce, de), null),
             CloneAppAction.parseOutcome(0, committed, emptyList()))
-        assertEquals(Outcome.Committed(backups = listOf(ce)),
+        assertEquals(Outcome.Committed(cleanup = listOf(ce)),
             CloneAppAction.parseOutcome(0, committed + "NB_FINISHED", emptyList()))
         assertEquals(Outcome.RecoveryRequired(listOf(de), null),
             CloneAppAction.parseOutcome(1, pending + listOf("NB_RECOVERY $de", "NB_FINISHED"), emptyList()))

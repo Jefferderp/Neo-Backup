@@ -99,8 +99,8 @@ class CloneBatchTest {
     }
 
     @Test
-    fun `continue after cleanup warning and retain previous data paths per app`() {
-        val first = Outcome.Committed(backups = listOf("/data/previous"))
+    fun `continue after cleanup warnings and report paths per app`() {
+        val first = Outcome.Committed(cleanup = listOf("/data/other"))
         val second = Outcome.Committed(cleanup = listOf("/data/work"))
         val result = execute {
             when (it.pkg) {
