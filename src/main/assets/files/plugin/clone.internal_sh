@@ -3,7 +3,7 @@
 set -eu
 umask 077
 # Do not run a cached older client or let a new client run an older script.
-[ "$#" -ge 8 ] && [ "$1" = --v7 ] || exit 2
+[ "$#" -ge 8 ] && [ "$1" = --v8 ] || exit 2
 shift
 box=$1
 helper=$7
@@ -367,7 +367,10 @@ move_new() {
     elif [ "${2%/*}" = "$dst" ]; then guard=to
     else guard=tree
     fi
-    "$helper" move "$1" "$2" "$guard" "$key"
+    "$helper" move "$1" "$2" "$guard" "$key" || {
+        echo "Clone move failed ($guard): $dst" >&2
+        return 1
+    }
 }
 
 # Never rename the package manager's CE/DE roots: Android tracks their inodes.
@@ -620,7 +623,20 @@ for work in $stage_dirs; do
     read -r kind src dst owner < "$work/info"
     if ! planned_removal; then
         mkdir "$work/old" "$work/partial"
-        "$box" cp -a "$src" "$work/new"
+        lookup_id "$dst" "$roots" || fail "Missing snapshot: $dst"
+        if [ "$key" != absent ]; then
+            dst_key=$key
+            same_work || fail "Temporary directory changed: $work"
+            "$helper" prepare "$work" "$key" "$dst" "$dst_key" || fail "Cannot prepare copy for: $dst"
+        fi
+        # When project inheritance is required, populate the prepared root
+        # instead of having cp create a new directory in the default project.
+        copy_from=$src
+        if [ -d "$work/new" ]; then
+            [ ! -L "$src" ] && [ ! -L "$work/new" ] || fail "Unsafe copy path: $src"
+            copy_from=$src/.
+        fi
+        "$box" cp -a "$copy_from" "$work/new"
         "$box" chown -Rh "$owner" "$work/new"
         if [ "$kind" = user ] || [ "$kind" = user_de ]; then
             for cache in "$work/new/cache" "$work/new/code_cache"; do

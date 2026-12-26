@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,13 +102,13 @@ internal class CloneViewModel : ViewModel() {
     fun requestBatch(apps: List<Candidate>) = checkRequest {
         val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
             ?: return@checkRequest CloneState.InvalidProfiles
-        review(route, apps, CloneAppAction.sourceApps(route.ids.source))
+        review(route, apps, CloneAppAction.profileApps(route.ids.source))
     }
 
     fun browse() = checkRequest {
         val route = pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles())
             ?: return@checkRequest CloneState.InvalidProfiles
-        CloneState.Browse(route, CloneAppAction.sourceApps(route.ids.source))
+        CloneState.Browse(route, CloneAppAction.profileApps(route.ids.source))
     }
 
     fun toggle(pkg: String) {
@@ -157,7 +158,7 @@ internal class CloneViewModel : ViewModel() {
             state = CloneBatch.execute(
                 request,
                 currentRoute = { pref_cloneProfiles.readForClone().resolve(CloneAppAction.profiles()) },
-                sourceApps = { CloneAppAction.sourceApps(route.ids.source) },
+                sourceApps = { CloneAppAction.profileApps(route.ids.source) },
                 preview = { CloneAppAction.preview(it.pkg, route, it.appId, estimate = false) },
                 transfer = { CloneAppAction.run(it, route, request.stopPeers(it)) },
             )
@@ -215,6 +216,7 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
                 val announcement = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                 if (state is CloneBatch.Report) {
                     SelectionContainer { Text(message, announcement) }
+                    OpenClonedApps(state)
                 } else {
                     Text(message, announcement)
                 }
@@ -234,6 +236,49 @@ private fun SimpleDialog(state: CloneState, model: CloneViewModel) {
             }
         },
     )
+}
+
+@Composable
+private fun OpenClonedApps(report: CloneBatch.Report) {
+    val scope = rememberCoroutineScope()
+    val labelCounts = remember(report) { report.items.values.groupingBy { it.label }.eachCount() }
+    var opening by remember(report) { mutableStateOf(false) }
+    var failed by remember(report) { mutableStateOf<String?>(null) }
+    for (pkg in report.outcomes.keys) {
+        val app = report.clonedApp(pkg) ?: continue
+        val name = if (labelCounts[app.label] == 1) app.label else app.qualifiedLabel
+        TextButton(
+            enabled = !opening,
+            onClick = {
+                if (opening) return@TextButton
+                opening = true
+                failed = null
+                scope.launch {
+                    try {
+                        if (!CloneAppAction.openClone(app, report.route)) failed = pkg
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed = pkg
+                    } finally {
+                        opening = false
+                    }
+                }
+            },
+        ) {
+            Text(
+                if (report.items.size == 1) stringResource(R.string.clone_open)
+                else stringResource(R.string.clone_open_named, name)
+            )
+        }
+        if (failed == pkg) {
+            Text(
+                stringResource(R.string.clone_open_failed, name, report.route.to),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
 }
 
 @Composable

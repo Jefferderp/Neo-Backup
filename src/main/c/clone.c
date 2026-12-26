@@ -6,11 +6,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -38,6 +40,47 @@ static void check_key(struct stat st, const char *expected) {
     int len = snprintf(key, sizeof(key), "%llu:%llu", (unsigned long long)st.st_dev,
                        (unsigned long long)st.st_ino);
     require(len > 0 && (size_t)len < sizeof(key) && !strcmp(key, expected));
+}
+
+static int inherit_project(int parent, const char *name, uint32_t project) {
+    int fd = open_dir(parent, name);
+    struct fsxattr stage = {0};
+    require(ioctl(fd, FS_IOC_FSGETXATTR, &stage) == 0);
+    stage.fsx_projid = project;
+    stage.fsx_xflags |= FS_XFLAG_PROJINHERIT;
+    if (ioctl(fd, FS_IOC_FSSETXATTR, &stage)) {
+        perror("Cannot set temporary storage project");
+        return 1;
+    }
+    require(ioctl(fd, FS_IOC_FSGETXATTR, &stage) == 0 &&
+            stage.fsx_projid == project && (stage.fsx_xflags & FS_XFLAG_PROJINHERIT));
+    return 0;
+}
+
+// Android assigns quota projects to app directories. On ext4 and F2FS even
+// same-mount renames into a PROJINHERIT directory fail with EXDEV if the
+// incoming inode belongs to another project. Set up only the private copy,
+// before cp creates any children (including symlinks and nested directories).
+static int prepare_stage(const char *work, const char *work_key, const char *dst, const char *dst_key) {
+    int parent = open_dir(AT_FDCWD, work), live = open_dir(AT_FDCWD, dst);
+    struct stat st;
+    require(fstat(parent, &st) == 0);
+    check_key(st, work_key);
+    require(fstat(live, &st) == 0);
+    check_key(st, dst_key);
+
+    struct fsxattr target = {0};
+    if (ioctl(live, FS_IOC_FSGETXATTR, &target)) {
+        if (errno == ENOTTY || errno == EOPNOTSUPP) return 0;
+        perror("Cannot read destination storage project");
+        return 1;
+    }
+    if (!(target.fsx_xflags & FS_XFLAG_PROJINHERIT)) return 0;
+    require(mkdirat(parent, "new", 0700) == 0);
+    // Apply the same admission rule to displaced entries. A separately
+    // charged cache must not move out if the kernel won't let it move back.
+    return inherit_project(parent, "new", target.fsx_projid) ||
+           inherit_project(parent, "old", target.fsx_projid);
 }
 
 // Never emulate this with stat followed by rename. Pin both parents and let
@@ -312,6 +355,7 @@ static int stop_peer(const char *pid_text, const char *uid_text, const char *pee
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1], "prepare")) return prepare_stage(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 5 && !strcmp(argv[1], "stop-peer")) return stop_peer(argv[2], argv[3], argv[4]);
     if (argc == 6 && !strcmp(argv[1], "move")) return move(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && !strcmp(argv[1], "digest"))

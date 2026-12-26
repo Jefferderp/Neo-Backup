@@ -434,6 +434,9 @@
     <string name="clone_progress">Cloning %1$s from %2$s to %3$s…</string>
     <string name="clone_complete">Clone complete</string>
     <string name="clone_results">Clone results</string>
+    <string name="clone_open">Open cloned app</string>
+    <string name="clone_open_named">Open %1$s</string>
+    <string name="clone_open_failed">Couldn’t open %1$s in %2$s. Check that the profile is unlocked and the app has a launcher icon.</string>
     <string name="clone_installed">Installed %1$s in %2$s.\n\nCopied and verified the app data from %3$s.</string>
     <string name="clone_replaced">Replaced the data for %1$s in %2$s with a verified copy from %3$s.</string>
     <string name="clone_error">Cloning failed.</string>

@@ -3,6 +3,7 @@ package com.machiav3lli.backup.manager.actions
 import com.machiav3lli.backup.data.preferences.CloneProfiles
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Operation
 import com.machiav3lli.backup.manager.actions.CloneAppAction.Outcome
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -159,6 +160,32 @@ class CloneAppActionTest {
         assertNull(CloneProfiles(10, 10).resolve(profiles))
         assertNull(CloneProfiles(0, 12).resolve(profiles))
         assertNull(CloneProfiles(12, 0).resolve(profiles))
+    }
+
+    @Test
+    fun `open checks and launches only the exact clone in the recorded destination`() = runBlocking {
+        val app = CloneAppAction.Item("org.example.notes", 10123, "Notes", CloneAppAction.Preview(Operation.INSTALL, 1))
+        val profiles = CloneAppAction.parseProfiles(users)
+        for (ids in listOf(CloneProfiles(0, 10), CloneProfiles(10, 0), CloneProfiles(10, 11))) {
+            val route = checkNotNull(ids.resolve(profiles))
+            val commands = mutableListOf<String>()
+            suspend fun open(inventory: Map<String, Int>) = CloneAppAction.openClone(app, route,
+                apps = { user, pkg ->
+                    assertEquals(ids.target, user)
+                    assertEquals(app.pkg, pkg)
+                    inventory
+                },
+                start = { commands.add(it) },
+            )
+            assertFalse(open(mapOf("${app.pkg}.debug" to app.appId)))
+            assertFalse(open(mapOf(app.pkg to 10124)))
+            assertTrue(commands.isEmpty())
+            assertTrue(open(mapOf(app.pkg to app.appId)))
+            val command = commands.single()
+            assertTrue(command.startsWith("am start -W --user ${ids.target} "))
+            assertTrue(command.contains("-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"))
+            assertTrue(command.endsWith("-p \"${app.pkg}\""))
+        }
     }
 
     @Test

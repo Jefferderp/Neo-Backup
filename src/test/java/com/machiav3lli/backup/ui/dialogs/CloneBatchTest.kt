@@ -80,6 +80,20 @@ class CloneBatchTest {
     }
 
     @Test
+    fun `open is offered for committed clones only even in partial batches`() {
+        val single = execute(review.copy(items = items.take(1), skipped = emptyMap()))
+        assertEquals(items.first(), single.clonedApp("a"))
+        for (stop in listOf(Outcome.Failed("failed"), Outcome.RecoveryRequired(emptyList(), null))) {
+            val report = execute { if (it.pkg == "a") Outcome.Committed(listOf("/data/work")) else stop }
+            assertEquals(items.first(), report.clonedApp("a"))
+            assertNull(report.clonedApp("b"))
+            assertNull(report.clonedApp("c"))
+            assertNull(report.clonedApp("missing"))
+        }
+        assertNull(execute(current = null).clonedApp("a"))
+    }
+
+    @Test
     fun `missing size estimate never blocks an install batch`() {
         val request = review.copy(items = items.map { it.copy(preview = it.preview.copy(copyKiB = null)) })
         assertNull(request.plan.required)

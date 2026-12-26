@@ -161,7 +161,7 @@ exec /bin/mkdir "$@"''')
       if [ "$SURVIVOR" = stop ] && [ "$2" = 424242 ] && [ "$3" = "$PLUGIN_UID" ] &&
          [ "$4" = "${SURVIVOR_PACKAGE:-org.example.api}" ]; then rm -rf proc/424242; exit 0; fi
       exit 1 ;;
-  digest) exec "$NATIVE" "$@" ;;
+  prepare|digest) exec "$NATIVE" "$@" ;;
   rm) if [ -n "$CLEANUP_ERROR" ]; then touch injected; exit 1; fi
       if [ -n "$LATE_CLEANUP" ] && [ ! -f injected ]; then
           printf late > "$LATE_CLEANUP/late" && touch injected
@@ -248,7 +248,7 @@ exec "$@"''')
         # Seed the fake process table before the script starts when the test asks for it.
         if env.get('STILL_RUNNING'):
             self.fake_proc(str(fake_uid))
-        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v7', 'box', mode, PKG, source, target, '10123', 'box', *peers],
+        return subprocess.run([os.getenv('CLONE_SHELL', 'sh'), '-c', script, 'clone', '--v8', 'box', mode, PKG, source, target, '10123', 'box', *peers],
                               cwd=self.root,
                               env=dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                        NATIVE=self.helper, FAKE_UID=str(fake_uid), **{k: str(v) for k, v in env.items()}),
@@ -488,6 +488,57 @@ static void swap_before_action(const char *name) {
         self.assertEqual(len(retained), 1, result.stdout)
         work, = dst.parent.glob('.nb-clone.*')
         self.assertIn(f'NB_CLEANUP {work}', result.stdout)
+
+    def project_destination(self):
+        # Use real kernel enforcement. Run with CLONE_TEST_PROJECTS=1 and
+        # TMPDIR on a disposable ext4 or F2FS filesystem with project quotas.
+        if not os.getenv('CLONE_TEST_PROJECTS'):
+            self.skipTest('requires TMPDIR with project quotas')
+        (self.root / 'installed').touch()
+        src, dst = self.pair(PATHS[2])
+        (dst / 'stale').unlink()
+        subprocess.run(['chattr', '-p', '1040123', '+P', dst], check=True)
+        (dst / 'stale').write_text('old')
+        return src, dst
+
+    def test_project_rollback_after_later_failure(self):
+        src, dst = self.project_destination()
+        before = (dst / 'stale').stat().st_ino
+        result = self.clone(MOVE_ERROR=1)
+        self.assert_recovery(result)
+        self.assertIn(str(self.pair(PATHS[1])[1]), result.stderr)
+        self.assertEqual((dst / 'stale').stat().st_ino, before)
+        self.assertEqual((dst / 'stale').read_text(), 'old')
+        self.assertFalse((dst / '.hidden file').exists())
+        self.assertEqual((src / '.hidden file').read_text(), PATHS[2])
+
+    def test_different_cache_project_is_not_stranded_on_rollback(self):
+        _, dst = self.project_destination()
+        cache = dst / 'cache'
+        cache.mkdir()
+        subprocess.run(['chattr', '-p', '1060123', '+P', cache], check=True)
+        (cache / 'keep').write_bytes(b'old')
+        result = self.clone(MOVE_ERROR=1)
+        self.assert_recovery(result)
+        self.assertEqual((cache / 'keep').read_bytes(), b'old')
+        self.assertEqual((dst / 'stale').read_text(), 'old')
+
+    def test_project_inheriting_destination(self):
+        src, dst = self.project_destination()
+        original = dst.stat().st_ino
+        (src / 'files').mkdir()
+        (src / 'files/state').write_bytes(b'new')
+        result = self.clone()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('NB_COMMITTED', result.stdout)
+        self.assertEqual(dst.stat().st_ino, original)
+        self.assertFalse((dst / 'stale').exists())
+        for name in ['.hidden file', 'files', 'files/state']:
+            attrs = subprocess.check_output(['lsattr', '-pd', dst / name], text=True)
+            self.assertEqual(attrs.split()[0], '1040123')
+        self.assertEqual((dst / 'files/state').read_bytes(), b'new')
+        self.assertEqual((src / 'files/state').read_bytes(), b'new')
+        self.assertFalse(list(self.root.rglob('.nb-clone.*')))
 
     def test_replacement_cleans_up_hard_links(self):
         (self.root / 'installed').touch()

@@ -25,6 +25,8 @@ internal object CloneBatch {
         val complete = problem == null && failed == null && skipped.isEmpty() && unattempted.isEmpty() &&
             outcomes.isNotEmpty() && outcomes.keys == items.keys &&
             outcomes.values.all { it is Outcome.Committed && it.cleanup.isEmpty() }
+
+        fun clonedApp(pkg: String): Item? = items[pkg]?.takeIf { outcomes[pkg] is Outcome.Committed }
     }
 
     data class Candidate(val pkg: String, val label: String = pkg, val eligible: Boolean = true)

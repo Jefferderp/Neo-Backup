@@ -62,14 +62,33 @@ object CloneAppAction {
     }
 
     // PackageManager in the app process cannot see apps installed only in Private Space.
-    suspend fun sourceApps(source: Int, pkg: String? = null): Map<String, Int> = withContext(Dispatchers.IO) {
-        require(source >= 0)
-        check(runAsRoot("am get-started-user-state $source").out.singleOrNull() == "RUNNING_UNLOCKED") {
-            "Start and unlock profile $source"
+    suspend fun profileApps(user: Int, pkg: String? = null): Map<String, Int> = withContext(Dispatchers.IO) {
+        require(user >= 0)
+        check(runAsRoot("am get-started-user-state $user").out.singleOrNull() == "RUNNING_UNLOCKED") {
+            "Start and unlock profile $user"
         }
         val filter = pkg?.let { " ${quote(it)}" }.orEmpty()
-        val lines = runAsRoot("pm list packages -U --user $source$filter").out
-        parsePackages(lines, source, Process.myUid() % UID_RANGE)
+        val lines = runAsRoot("pm list packages -U --user $user$filter").out
+        parsePackages(lines, user, Process.myUid() % UID_RANGE)
+    }
+
+    // Never fall back to the local launcher: it may open the original instead.
+    internal suspend fun openClone(
+        item: Item,
+        route: CloneProfiles.Resolved,
+        apps: suspend (Int, String) -> Map<String, Int> = ::profileApps,
+        start: (String) -> Boolean = { command ->
+            val result = runAsRoot(command, throwFail = false)
+            result.isSuccess && "Status: ok" in result.out
+        },
+    ): Boolean {
+        val target = route.ids.target
+        if (apps(target, item.pkg)[item.pkg] != item.appId) return false
+        return withContext(Dispatchers.IO) {
+            // Match a launcher tap (NEW_TASK | RESET_TASK_IF_NEEDED).
+            start("am start -W --user $target -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+                "-f 0x10200000 -p ${quote(item.pkg)}")
+        }
     }
 
     enum class Operation(val argument: String) {
@@ -173,13 +192,13 @@ object CloneAppAction {
             require(route.ids.resolve(profiles()) == route) { "Clone profiles changed" }
             val (source, target) = route.ids
             // pm's package filter is a substring match. Require the exact package and UID.
-            val appId = sourceApps(source, pkg)[pkg]
+            val appId = profileApps(source, pkg)[pkg]
             require(appId == expectedAppId) { "Source package changed or not installed in profile $source" }
             val script = checkNotNull(InternalShellScriptPlugin.findScript("clone")) {
                 "Clone script not available"
             }
             val helper = NeoApp.context.applicationInfo.nativeLibraryDir + "/libnbclone.so"
-            val command = "sh ${quote(script)} --v7 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}" +
+            val command = "sh ${quote(script)} --v8 $utilBoxQ $mode ${quote(pkg)} $source $target $appId ${quote(helper)}" +
                 stopPeers.joinToString("") { " ${quote(it)}" }
             runAsRoot(command, throwFail = false)
         }
