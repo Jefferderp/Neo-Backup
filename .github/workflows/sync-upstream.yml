@@ -2,17 +2,162 @@ name: Sync upstream and publish APK
 
 on:
   schedule:
-    - cron: '17 9 * * *' # Daily at 09:17 UTC
+    - cron: '23 6 * * *' # Daily at 06:23 UTC
   workflow_dispatch:
+    inputs:
+      maintenance_only:
+        description: Check upstream and record a due audit without merging, building or publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency: sync-upstream-main
 
+env:
+  CERT: 19f0b245cc1c4ddd8c02dfc32587577de9e257b63b80d4b1681b9197a7843e82
+
 jobs:
-  sync:
+  prepare:
     if: github.repository == 'Jefferderp/Neo-Backup' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      pending: ${{ steps.check.outputs.pending }}
+      report: ${{ steps.audit.outputs.report }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Check upstream main, stable release and unpublished changes
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          stable=$(gh api repos/NeoApplications/Neo-Backup/releases/latest --jq .tag_name)
+          test -n "$stable"
+          echo "Upstream main: $upstream; latest stable: $stable"
+
+          # A report changes HEAD and the fork build number, but not the APK.
+          # Compare to a published release, not just a tag left by a failed upload.
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ $tag =~ ^fork-([1-9][0-9]*)-([0-9a-f]{12})$ ]]
+          build=${BASH_REMATCH[1]}
+          prefix=${BASH_REMATCH[2]}
+          sha=$(git rev-parse "refs/tags/$tag^{commit}")
+          count=$(git rev-list --count "$sha")
+          test "${sha:0:12}" = "$prefix"
+          test "$count" = "$build"
+          git merge-base --is-ancestor "$sha" HEAD
+          base=$(git merge-base "$upstream" "$sha")
+          changes=$(git diff --no-renames --name-only "$sha" HEAD -- . ':(exclude).github/release-audit.md' \
+            ':(exclude).github/workflows/sync-upstream.yml' ':(exclude)README.md')
+          if [[ $base == "$upstream" && -z $changes ]]; then
+            echo "Current release: $tag"
+            printf 'tag=%s\nsha=%s\nbuild=%s\n' "$tag" "$sha" "$build" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Sync or release pending; deferring the audit.'
+            echo 'pending=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify published Neo Backup APK every 30 UTC days
+        id: audit
+        if: steps.check.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+          SHA: ${{ steps.check.outputs.sha }}
+          BUILD: ${{ steps.check.outputs.build }}
+        run: |
+          last=$(git log -1 --format=%ct -- .github/release-audit.md)
+          now=$(date -u +%s)
+          if [[ -n $last ]] && (( now / 86400 - last / 86400 < 30 )); then
+            echo 'Published APK audit not due yet.'
+            exit 0
+          fi
+
+          dir=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
+          git show "$SHA:src/main/assets/files/plugin/clone.internal_sh" > "$dir/tagged-script"
+          cd "$dir"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p NeoBackup.apk -p NeoBackup.apk.sha256
+          sha256sum NeoBackup.apk > actual
+          cmp actual NeoBackup.apk.sha256
+          read -r digest _ < actual
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq \
+            '.assets | sort_by(.name)[] | select(.name == "NeoBackup.apk" or .name == "NeoBackup.apk.sha256") | .digest' > published
+          sha256sum NeoBackup.apk NeoBackup.apk.sha256 | cut -d' ' -f1 | sed 's/^/sha256:/' > calculated
+          cmp calculated published
+
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/apksigner" verify --print-certs NeoBackup.apk > certificates.txt
+          signer=$(grep -E '^(Signer #[0-9]+|V[0-9.]+ Signer):? certificate SHA-256 digest: ' certificates.txt | cut -d' ' -f6 | sort -u)
+          test "$signer" = "$CERT"
+          "$tools/aapt2" dump badging NeoBackup.apk > manifest.txt
+          grep -F "package: name='com.machiav3lli.backup' versionCode='$BUILD' " manifest.txt
+          if grep -q '^application-debuggable' manifest.txt; then exit 1; fi
+          unzip -p NeoBackup.apk assets/files/plugin/clone.internal_sh | cmp - tagged-script
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            unzip -p NeoBackup.apk "lib/$abi/libnbclone.so" > helper
+            test -s helper
+          done
+
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo 'report<<END_REPORT'
+            echo '# Neo Backup release audit'
+            echo
+            echo "[Passed on $(date -u +%F) UTC]($url/actions/runs/$GITHUB_RUN_ID) · [$TAG]($url/releases/tag/$TAG) · [Source $SHA]($url/tree/$SHA)"
+            echo
+            echo "- NeoBackup.apk SHA-256: $digest (matches NeoBackup.apk.sha256)."
+            echo '- Both files match their GitHub release asset digests.'
+            echo "- APK signature verified. Pinned certificate SHA-256: $signer."
+            echo "- Non-debuggable com.machiav3lli.backup, versionCode $BUILD."
+            echo '- Clone script matches the tagged source. Non-empty libnbclone.so present for armeabi-v7a, arm64-v8a, x86 and x86_64.'
+            echo END_REPORT
+          } >> "$GITHUB_OUTPUT"
+
+  record-audit:
+    needs: prepare
+    if: >-
+      github.repository == 'Jefferderp/Neo-Backup' && github.ref == 'refs/heads/main' &&
+      needs.prepare.outputs.report != '' && needs.prepare.outputs.pending != 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: .github
+      - name: Commit only a successful, still-due audit on the checked revision
+        shell: bash
+        env:
+          REPORT: ${{ needs.prepare.outputs.report }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          last=$(git log -1 --format=%ct -- .github/release-audit.md)
+          now=$(date -u +%s)
+          if [[ -n $last ]] && (( now / 86400 - last / 86400 < 30 )); then exit 0; fi
+          test -n "$REPORT"
+          test ! -L .github/release-audit.md
+          printf '%s\n' "$REPORT" > .github/release-audit.md
+          git add -- .github/release-audit.md
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Record successful Neo Backup APK verification' -- .github/release-audit.md
+          git push origin HEAD:refs/heads/main
+
+  sync:
+    needs: prepare
+    if: needs.prepare.outputs.pending == 'true' && !inputs.maintenance_only
     permissions:
       contents: write
     outputs:
@@ -30,6 +175,7 @@ jobs:
       - name: Merge NeoApplications/main into the fork
         shell: bash
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git refs/heads/main
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
             echo 'Already up to date.'
@@ -42,8 +188,8 @@ jobs:
             echo '::error::Upstream merge failed. Check the log for conflicts and resolve manually. Nothing was pushed.'
             exit 1
           fi
-          if ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows; then
-            echo '::error::Review workflow changes manually before syncing.'
+          if ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows .github/release-audit.md; then
+            echo '::error::Review workflow or audit changes manually before syncing.'
             exit 1
           fi
           git push origin HEAD:refs/heads/main
@@ -118,7 +264,6 @@ jobs:
       SHA: ${{ needs.sync.outputs.sha }}
       BUILD: ${{ needs.sync.outputs.build }}
       TAG: ${{ needs.sync.outputs.tag }}
-      CERT: 19f0b245cc1c4ddd8c02dfc32587577de9e257b63b80d4b1681b9197a7843e82
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
