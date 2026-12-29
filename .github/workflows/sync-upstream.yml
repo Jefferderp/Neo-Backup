@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       maintenance_only:
-        description: Check upstream and record a due audit without merging, building or publishing
+        description: Check stable releases and record a due audit without merging, building or publishing
         type: boolean
         default: false
 
@@ -17,6 +17,13 @@ concurrency: sync-upstream-main
 
 env:
   CERT: 19f0b245cc1c4ddd8c02dfc32587577de9e257b63b80d4b1681b9197a7843e82
+  # Neo Backup publishes X.Y.Z and X.Y.Z-N (numeric hotfix). Apply the same
+  # policy when choosing a release and immediately before merging its commit.
+  STABLE_TAG_FILTER: |
+    select(.draft == false and .prerelease == false and .published_at)
+    | select(.tag_name | test("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9]+)?\\z"))
+    | select((.name // "") | test("alpha|beta|preview|nightly|snapshot|canary|pre[-_ ]?release|release[-_ ]?candidate|(^|[^a-z])(rc|dev|test|experimental|unstable)([^a-z]|$)"; "i") | not)
+    | .tag_name
 
 jobs:
   prepare:
@@ -25,6 +32,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       pending: ${{ steps.check.outputs.pending }}
+      stable: ${{ steps.check.outputs.stable }}
+      upstream: ${{ steps.check.outputs.upstream }}
       report: ${{ steps.audit.outputs.report }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -32,17 +41,31 @@ jobs:
           fetch-depth: 0
           sparse-checkout: .github
           persist-credentials: false
-      - name: Check upstream main, stable release and unpublished changes
+      - name: Check published upstream stable releases and unpublished fork changes
         id: check
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git refs/heads/main
-          upstream=$(git rev-parse FETCH_HEAD)
-          stable=$(gh api repos/NeoApplications/Neo-Backup/releases/latest --jq .tag_name)
-          test -n "$stable"
-          echo "Upstream main: $upstream; latest stable: $stable"
+          # The fork already includes 8.4.0-1. Remember later stable merges even
+          # if upstream withdraws a release or publishes an older maintenance line.
+          last=$(git log --first-parent --merges -1 --format=%s --grep='^Merge upstream stable ')
+          floor=${last#Merge upstream stable }
+          floor=${floor:-8.4.0-1}
+          stable=$(gh api --paginate 'repos/NeoApplications/Neo-Backup/releases?per_page=100' |
+            jq -c ".[] | $STABLE_TAG_FILTER" |
+            jq -sr --arg floor "$floor" '
+              def version: split("-") | [ (.[0] | split(".")[]), (.[1] // "0") ] | map(tonumber);
+              map(select(version > ($floor | version))) | max_by(version) // empty')
+          upstream=''
+          if [[ -n $stable ]]; then
+            git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git "refs/tags/$stable"
+            upstream=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+            echo "Upstream stable: $stable ($upstream)"
+            printf 'stable=%s\nupstream=%s\n' "$stable" "$upstream" >> "$GITHUB_OUTPUT"
+          else
+            echo "No published stable release newer than $floor."
+          fi
 
           # A report changes HEAD and the fork build number, but not the APK.
           # Compare to a published release, not just a tag left by a failed upload.
@@ -55,10 +78,9 @@ jobs:
           test "${sha:0:12}" = "$prefix"
           test "$count" = "$build"
           git merge-base --is-ancestor "$sha" HEAD
-          base=$(git merge-base "$upstream" "$sha")
           changes=$(git diff --no-renames --name-only "$sha" HEAD -- . ':(exclude).github/release-audit.md' \
             ':(exclude).github/workflows/sync-upstream.yml' ':(exclude)README.md')
-          if [[ $base == "$upstream" && -z $changes ]]; then
+          if [[ -z $changes ]] && { [[ -z $upstream ]] || git merge-base --is-ancestor "$upstream" "$sha"; }; then
             echo "Current release: $tag"
             printf 'tag=%s\nsha=%s\nbuild=%s\n' "$tag" "$sha" "$build" >> "$GITHUB_OUTPUT"
           else
@@ -172,19 +194,35 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Merge NeoApplications/main into the fork
+      - name: Merge only the checked upstream stable release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ needs.prepare.outputs.stable }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git refs/heads/main
-          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+          # Unpublished fork changes can still need a build without an upstream update.
+          if [[ -z $STABLE && -z $UPSTREAM ]]; then exit 0; fi
+          [[ $STABLE =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ && $UPSTREAM =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags https://github.com/NeoApplications/Neo-Backup.git "refs/tags/$STABLE"
+          if [[ $(git rev-parse --verify 'FETCH_HEAD^{commit}') != "$UPSTREAM" ]]; then
+            echo '::error::Upstream release tag moved after verification. Nothing was pushed.'
+            exit 1
+          fi
+          if git merge-base --is-ancestor "$UPSTREAM" HEAD; then
             echo 'Already up to date.'
             exit 0
+          fi
+          current=$(gh api "repos/NeoApplications/Neo-Backup/releases/tags/$STABLE" | jq -r "$STABLE_TAG_FILTER")
+          if [[ $current != "$STABLE" ]]; then
+            echo '::error::Upstream release is no longer stable. Nothing was pushed.'
+            exit 1
           fi
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ! git merge --no-edit FETCH_HEAD; then
+          if ! git merge --no-ff -m "Merge upstream stable $STABLE" "$UPSTREAM"; then
             echo '::error::Upstream merge failed. Check the log for conflicts and resolve manually. Nothing was pushed.'
             exit 1
           fi
